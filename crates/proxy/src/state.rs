@@ -439,21 +439,42 @@ pub const TURN_STATE_MEMO_MAX: usize = 4096;
 /// [`TURN_STATE_MEMO_TTL_SECS`] after its last use (recorded, or looked up
 /// live), so a long turn that keeps echoing its token keeps it; past
 /// [`TURN_STATE_MEMO_MAX`] the least recently used goes.
-#[derive(Default)]
+///
+/// A second one, with its own bounds ([`TurnStateMemo::with_bounds`]), holds
+/// which Grok account issued each piece of encrypted reasoning over the direct
+/// connection, which is sent back to that account alone.
 pub struct TurnStateMemo {
     /// Token digest -> (issuing account id, when it was last used).
     entries: parking_lot::Mutex<HashMap<String, (String, DateTime<Utc>)>>,
+    ttl_secs: i64,
+    max: usize,
+}
+
+impl Default for TurnStateMemo {
+    fn default() -> Self {
+        Self::with_bounds(TURN_STATE_MEMO_TTL_SECS, TURN_STATE_MEMO_MAX)
+    }
 }
 
 impl TurnStateMemo {
+    /// A memo that keeps an entry `ttl_secs` after its last use, and `max` of
+    /// them.
+    pub fn with_bounds(ttl_secs: i64, max: usize) -> Self {
+        Self {
+            entries: Default::default(),
+            ttl_secs,
+            max,
+        }
+    }
+
     /// Remember that `account` issued `token` at `now`.
     pub fn record(&self, token: &str, account: &str, now: DateTime<Utc>) {
         let key = pill_router_core::storage::hash_token(token);
         let mut g = self.entries.lock();
-        if !g.contains_key(&key) && g.len() >= TURN_STATE_MEMO_MAX {
-            let cutoff = now - ChronoDuration::seconds(TURN_STATE_MEMO_TTL_SECS);
+        if !g.contains_key(&key) && g.len() >= self.max {
+            let cutoff = now - ChronoDuration::seconds(self.ttl_secs);
             g.retain(|_, (_, at)| *at > cutoff);
-            if g.len() >= TURN_STATE_MEMO_MAX
+            if g.len() >= self.max
                 && let Some(k) = g
                     .iter()
                     .min_by_key(|(_, (_, at))| *at)
@@ -472,7 +493,7 @@ impl TurnStateMemo {
         let key = pill_router_core::storage::hash_token(token);
         let mut g = self.entries.lock();
         match g.get_mut(&key) {
-            Some((acct, at)) if now - *at < ChronoDuration::seconds(TURN_STATE_MEMO_TTL_SECS) => {
+            Some((acct, at)) if now - *at < ChronoDuration::seconds(self.ttl_secs) => {
                 *at = (*at).max(now);
                 Some(acct.clone())
             }
@@ -489,6 +510,17 @@ impl TurnStateMemo {
         self.issuer(token, now).as_deref() == Some(account)
     }
 
+    /// `account` was removed: what it issued is nobody's from here, and stays
+    /// known as issued, so it goes neither to a later account of that id nor
+    /// to anyone else.
+    pub fn disown(&self, account: &str) {
+        for (by, _) in self.entries.lock().values_mut() {
+            if by == account {
+                by.clear();
+            }
+        }
+    }
+
     /// Tokens remembered (live or not yet swept).
     pub fn len(&self) -> usize {
         self.entries.lock().len()
@@ -499,6 +531,16 @@ impl TurnStateMemo {
         self.entries.lock().is_empty()
     }
 }
+
+/// How long after its last use a direct Grok account is remembered as the one
+/// that issued a piece of encrypted reasoning.
+pub const REASONING_ISSUER_TTL_SECS: i64 = 24 * 3600;
+/// Most pieces of encrypted reasoning remembered at once.
+pub const REASONING_ISSUER_MAX: usize = 16 * 1024;
+
+/// How long after an account check the next refused token may start another
+/// (see [`ProxyState::check_refused_account`]).
+pub const REFUSED_ACCOUNT_CHECK_SECS: i64 = 600;
 
 /// Everything the data plane needs. Construct with [`ProxyDeps`].
 pub struct ProxyInner {
@@ -528,6 +570,9 @@ pub struct ProxyInner {
     pub terse_oauth_memo: TerseOAuthMemo,
     /// Which Codex account issued each turn-state token (see [`TurnStateMemo`]).
     pub turn_state_memo: TurnStateMemo,
+    /// Which directly connected Grok account issued each piece of encrypted
+    /// reasoning (digests only, in memory).
+    pub reasoning_issuer: TurnStateMemo,
     /// Reasoning efforts an upstream rejected and the effort it then
     /// served (see [`EffortClampMemo`]).
     pub effort_clamp_memo: EffortClampMemo,
@@ -548,7 +593,14 @@ pub struct ProxyInner {
     refresher: parking_lot::RwLock<Option<Arc<dyn CredentialRefresher>>>,
     subscription_gate: parking_lot::RwLock<Option<SubscriptionGate>>,
     capacity_miss: parking_lot::RwLock<Option<CapacityMissHook>>,
+    account_check: parking_lot::RwLock<Option<AccountCheck>>,
+    /// When each account was last checked for a refused token.
+    refused_checks: parking_lot::Mutex<HashMap<String, DateTime<Utc>>>,
 }
+
+/// Starts one ordinary check of an account (by id), as the quota poller does
+/// it. Must return at once: the check goes on by itself.
+pub type AccountCheck = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Returns a refusal message when subscription (harness) routes must not be
 /// served to this data plane right now (e.g. unauthenticated on an exposed bind).
@@ -649,6 +701,10 @@ impl ProxyState {
             shutdown: d.shutdown.unwrap_or_default(),
             terse_oauth_memo: TerseOAuthMemo::default(),
             turn_state_memo: TurnStateMemo::default(),
+            reasoning_issuer: TurnStateMemo::with_bounds(
+                REASONING_ISSUER_TTL_SECS,
+                REASONING_ISSUER_MAX,
+            ),
             effort_clamp_memo: EffortClampMemo::default(),
             cache_prefixes: Default::default(),
             cache_diag_ring: Default::default(),
@@ -658,6 +714,8 @@ impl ProxyState {
             refresher: parking_lot::RwLock::new(d.refresher),
             subscription_gate: parking_lot::RwLock::new(None),
             capacity_miss: parking_lot::RwLock::new(None),
+            account_check: parking_lot::RwLock::new(None),
+            refused_checks: Default::default(),
         }))
     }
 
@@ -678,6 +736,43 @@ impl ProxyState {
     /// Call `hook` whenever a request is turned away for lack of capacity.
     pub fn set_capacity_miss_hook(&self, hook: CapacityMissHook) {
         *self.0.capacity_miss.write() = Some(hook);
+    }
+
+    /// Start `check` for an account whose own CLI has to look at a token the
+    /// provider refused.
+    pub fn set_account_check(&self, check: AccountCheck) {
+        *self.0.account_check.write() = Some(check);
+    }
+
+    /// The provider refused the token of `account_id`, and its CLI has no
+    /// other: have the account checked, at most once in
+    /// [`REFUSED_ACCOUNT_CHECK_SECS`]. The check is what makes the CLI renew
+    /// its sign-in or give it up, and what then flags the account or not.
+    pub(crate) fn check_refused_account(&self, account_id: &str) {
+        let Some(check) = self.0.account_check.read().clone() else {
+            return;
+        };
+        let now = self.router.now();
+        {
+            let mut last = self.0.refused_checks.lock();
+            let wait = ChronoDuration::seconds(REFUSED_ACCOUNT_CHECK_SECS);
+            last.retain(|_, at| now - *at < wait);
+            if last.contains_key(account_id) {
+                return;
+            }
+            last.insert(account_id.to_string(), now);
+        }
+        check(account_id);
+    }
+
+    /// Drop what the direct connection of `account_id` left in memory, once the
+    /// account is removed: a later one under its id starts clean.
+    pub fn forget_account(&self, account_id: &str) {
+        self.reasoning_issuer.disown(account_id);
+        self.0.refused_checks.lock().remove(account_id);
+        if let Some(r) = self.refresher() {
+            r.forget(account_id);
+        }
     }
 
     /// A request was turned away for lack of capacity: tell the hook.
@@ -971,6 +1066,14 @@ mod tests {
         assert!(m.issued_by("tok-a", "a", t0()));
         assert!(!m.issued_by("tok-a", "b", t0()));
         assert!(!m.issued_by("tok-b", "a", t0()));
+        // Of a removed account: known, and nobody's.
+        let removed = TurnStateMemo::default();
+        removed.record("tok-a", "a", t0());
+        removed.record("tok-b", "b", t0());
+        removed.disown("a");
+        assert!(!removed.issued_by("tok-a", "a", t0()));
+        assert!(removed.issuer("tok-a", t0()).is_some());
+        assert!(removed.issued_by("tok-b", "b", t0()));
         // Only the digest is held, never the token.
         assert!(!m.entries.lock().contains_key("tok-a"));
         let ttl = ChronoDuration::seconds(TURN_STATE_MEMO_TTL_SECS);

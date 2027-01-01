@@ -673,57 +673,7 @@ pub fn harness_tos_ban_banner(provider: SubscriptionProvider, update: &Value) ->
 // (also used by the usage study ledger, hence in core).
 pub use pill_router_core::secret::redact_url_queries;
 
-/// When a quota banner says the limit resets "in 3 days, 59 minutes" (or
-/// "resets in 1 day, 2 hours, 5 minutes", "reset in 45 minutes", ...), the
-/// moment that happens counted from `now`. Units are days, hours, minutes and
-/// seconds (singular or plural, case-insensitive), separated by commas,
-/// "and" or whitespace. `None` when no such phrase is found, the duration is
-/// zero, or it is more than 366 days.
-pub fn parse_harness_quota_reset(
-    text: &str,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Option<chrono::DateTime<chrono::Utc>> {
-    let lower = text.to_ascii_lowercase();
-    let rest = lower.match_indices("reset").find_map(|(i, _)| {
-        let after = &lower[i + "reset".len()..];
-        let after = after.strip_prefix('s').unwrap_or(after);
-        let trimmed = after.trim_start();
-        if trimmed.len() == after.len() {
-            return None;
-        }
-        trimmed
-            .strip_prefix("in")
-            .filter(|r| r.starts_with(char::is_whitespace))
-    })?;
-    let mut words = rest
-        .split(|c: char| c.is_whitespace() || c == ',')
-        .filter(|w| !w.is_empty());
-    let mut total: i64 = 0;
-    while let Some(word) = words.next() {
-        if word == "and" {
-            continue;
-        }
-        let Ok(n) = word.parse::<u32>() else { break };
-        let Some(raw_unit) = words.next() else { break };
-        let unit = raw_unit.trim_end_matches(|c: char| !c.is_ascii_alphabetic());
-        let secs: i64 = match unit {
-            "day" | "days" => 86_400,
-            "hour" | "hours" => 3_600,
-            "minute" | "minutes" => 60,
-            "second" | "seconds" => 1,
-            _ => break,
-        };
-        total = total.checked_add(i64::from(n).checked_mul(secs)?)?;
-        // A sentence ends the duration.
-        if raw_unit.ends_with('.') {
-            break;
-        }
-    }
-    if total <= 0 {
-        return None;
-    }
-    pill_router_core::times::time_from(now, chrono::TimeDelta::try_seconds(total)?)
-}
+pub use pill_router_core::times::reset_in_text as parse_harness_quota_reset;
 
 /// Extract plain text from ACP content blocks (used for logging and the HTTP bridge).
 pub fn content_text(blocks: &[Value]) -> String {

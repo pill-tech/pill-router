@@ -978,6 +978,10 @@ textarea.input {
   font-weight: 600;
   letter-spacing: -0.01em;
 }
+/* A question can name an account or a provider: a long unbroken name wraps, as in the drawer's title. */
+[data-slot="alert-dialog-title"] {
+  overflow-wrap: anywhere;
+}
 [data-slot="dialog-description"],
 [data-slot="alert-dialog-description"] {
   margin: 0;

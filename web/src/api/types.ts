@@ -1170,7 +1170,7 @@ export interface SigninStartBody {
   provider: Provider
   label: string
   account_id?: string
-  /** New accounts only; left out, Claude Code starts on HTTP OAuth and the rest ACP-only. */
+  /** New accounts only; left out, Claude Code starts on HTTP OAuth and the rest on their app's own connection. */
   http_oauth_enabled?: boolean
 }
 

@@ -14,7 +14,7 @@ import {
   runwayFor,
   tierWeight,
 } from "../lib/capacity"
-import { PROVIDERS, capSkip, healthReason, laneName, providerName } from "../lib/format"
+import { PROVIDERS, capSkip, healthReason, httpOauthAllowed, laneName, providerName } from "../lib/format"
 import { runwayLabel, sortRunway } from "../lib/runway"
 import { ApiError, networkError } from "./errors"
 import type {
@@ -739,10 +739,42 @@ function healthScenarioSeed(s: Seed): Seed {
   return label ? { ...s, label } : s
 }
 
+/**
+ * The Grok connection QA scenario, `?demo=grok` (`?demo=1` keeps the default fleet as it is): the default demo plus
+ * Grok accounts connected straight to xAI, one of them working, one whose CLI xAI finds too old and one whose
+ * sign-in file can't be used, and a long-named one whose switch never saves. Saving the switch takes about 1.5 s.
+ */
+const grokScenario = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("demo") === "grok"
+
+/** The `?demo=grok` accounts. `off` is the default fleet's own. */
+export const GROK_QA = { off: "grok-1", on: "grok-2", oldCli: "grok-3", badFile: "grok-4", unsaved: "grok-5" } as const
+
+/** How long saving the switch takes in `?demo=grok`, in ms (tests shorten it). */
+export const SLOW_SWITCH = { ms: 1500 }
+
+const GROK_QA_SEEDS: Seed[] = [
+  { id: GROK_QA.on, provider: "grok", label: "Grok #2", plan: "SuperGrok", http: true, buckets: [bucket("seven_day", 12, 120)] },
+  { id: GROK_QA.oldCli, provider: "grok", label: "Grok #3", plan: "SuperGrok", http: true, buckets: [bucket("seven_day", 45, 60)] },
+  { id: GROK_QA.badFile, provider: "grok", label: "Grok #4", plan: "SuperGrok", http: true, buckets: [bucket("seven_day", 20, 90)] },
+  { id: GROK_QA.unsaved, provider: "grok", label: "Grok plan shared by the research and evaluation team · Save fails", plan: "SuperGrok", buckets: [bucket("seven_day", 5, 150)] },
+]
+
+/** Why the router skips them, in its own words. */
+const GROK_QA_ERRORS: Record<string, string> = {
+  [GROK_QA.oldCli]: "xAI refused this Grok CLI version: update the Grok CLI",
+  [GROK_QA.badFile]: "no usable Grok token: its sign-in file cannot be read",
+}
+
+/** As the router shows it: the reason stands only while the account is on and connected directly. */
+function grokConnection(a: Account): Account {
+  const why = GROK_QA_ERRORS[a.id]
+  return grokScenario && why && a.enabled && a.http_oauth_enabled ? { ...a, status: "error", last_error: why } : a
+}
+
 // ---------------------------------------------------------------- mutable state
 
 const state = {
-  accounts: [...SEEDS, ...(estimatesScenario ? ESTIMATE_SEEDS : [])].map((s) => seedAccount(workspaceScenario ? workspaceScenarioSeed(s) : healthScenario ? healthScenarioSeed(s) : s)),
+  accounts: [...SEEDS, ...(estimatesScenario ? ESTIMATE_SEEDS : grokScenario ? GROK_QA_SEEDS : [])].map((s) => seedAccount(workspaceScenario ? workspaceScenarioSeed(s) : healthScenario ? healthScenarioSeed(s) : s)),
   providers: PROVIDER_SEEDS.map(seedProvider),
   routes: structuredClone(ROUTES),
   discovered: structuredClone(DISCOVERED),
@@ -967,7 +999,7 @@ function seedAccount(s: Seed): Account {
     enabled: true,
     routing_priority: s.priority ?? "normal",
     http_oauth_enabled: !!s.http,
-    http_oauth_supported: s.provider === "claude_code" || s.provider === "codex",
+    http_oauth_supported: httpOauthAllowed(s.provider),
     status: s.signin ? "needs_signin" : s.verify ? "validation_required" : "active",
     needs_signin: !!s.signin,
     validation_required: !!s.verify,
@@ -1654,7 +1686,7 @@ function policyView(): ResetPolicy {
 const PROVIDER_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/
 
 function accountsView(): Account[] {
-  return state.accounts.map((a) => ({
+  return state.accounts.map(grokConnection).map((a) => ({
     ...a,
     grants: a.grants.map((g) => ({ ...g, effective_mode: effectiveMode(g, a.provider) })),
   }))
@@ -2549,6 +2581,11 @@ export async function demoFetch<T>(method: string, rawPath: string, body?: unkno
     if (seg[2] === HEALTH_QA.unreachable) throw networkError()
     if (seg[2] === HEALTH_QA.slow) return structuredClone(await slowProbe(HEALTH_QA.slow)) as T
   }
+  // `?demo=grok`: saving the switch takes a moment, and for one account it never reaches the router.
+  if (grokScenario && method === "PATCH" && seg[1] === "accounts" && typeof b.http_oauth_enabled === "boolean") {
+    await delay(SLOW_SWITCH.ms)
+    if (seg[2] === GROK_QA.unsaved) throw networkError()
+  }
   const result = handle(method, path, seg, url.searchParams, b)
   return structuredClone(result) as T
 }
@@ -2754,7 +2791,7 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
     const httpChoice = typeof b.http_oauth_enabled === "boolean" ? b.http_oauth_enabled : undefined
     if (accountId && httpChoice !== undefined) throw invalid("http_oauth_enabled applies only to a new account")
     const http = httpChoice ?? provider === "claude_code"
-    if (http && provider !== "claude_code" && provider !== "codex") throw new ApiError(422, "compliance_violation", `${provider} is ACP-only`)
+    if (http && !httpOauthAllowed(provider)) throw new ApiError(422, "compliance_violation", `${provider} is ACP-only`)
     if (accountId) {
       const existing = state.accounts.find((a) => a.id === accountId)
       if (!existing) throw notFound(`account \`${accountId}\``)

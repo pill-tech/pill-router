@@ -118,6 +118,8 @@ pub trait CredentialRefresher: Send + Sync {
         account_id: &str,
         rejected_access_token: &str,
     ) -> CoreResult<OAuthCredential>;
+    /// Drop what is remembered of an account that was removed.
+    fn forget(&self, _account_id: &str) {}
 }
 
 /// Per-caller admission hook for ACP prompts, implemented by the server's

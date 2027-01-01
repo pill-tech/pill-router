@@ -14,7 +14,7 @@ Part of [pill.dev](https://pill.dev).
 
 ## What it does
 
-- **ACP-first subscription pooling:** Pool Claude Code, Codex, Antigravity, Muse, and Grok accounts with isolated per-account homes and official harnesses. Optional per-provider HTTP OAuth executor for Claude and Codex; Antigravity, Muse and Grok completions stay strictly ACP-only (Antigravity quota is read from Google's Cloud Code quota summary, with an ACP probe as fallback; the same `pollers.antigravity_quota_summary` switch lets pill-router set up a missing Cloud Code project through `onboardUser`, which changes the Google account; see [SECURITY.md](SECURITY.md)).
+- **ACP-first subscription pooling:** Pool Claude Code, Codex, Antigravity, Muse, and Grok accounts with isolated per-account homes and official harnesses. Optional per-account HTTP OAuth executor for Claude, Codex and Grok (Grok: off by default, [at your own risk](#grok-connected-directly)); Antigravity and Muse completions stay strictly ACP-only (Antigravity quota is read from Google's Cloud Code quota summary, with an ACP probe as fallback; the same `pollers.antigravity_quota_summary` switch lets pill-router set up a missing Cloud Code project through `onboardUser`, which changes the Google account; see [SECURITY.md](SECURITY.md)).
 - **Custom API provider mesh:** Add unlimited OpenAI-, Anthropic-, and Gemini-compatible API providers with ordered failover, weighted / lowest-latency / lowest-cost load balancing, model alias mapping, circuit breakers, and daily/monthly spend caps.
 - **Canonical model routes & bucket graph:** Map one model (e.g. `claude-opus-5-5`) across multiple subscription pools and API fallbacks, while internally tracking per-model token burn and prompt-cache hit rates across shared 5h, 7d, and scoped quota buckets.
 - **Protocol fidelity:** Preserves thinking blocks and family-scoped thought signatures, server-side compaction (`/v1/responses/compact`), Codex web search (`/v1/alpha/search`), image generation, session affinity with monotonic 429 lock guards, and pre-commit failover on empty or capacity-error streams.
@@ -126,6 +126,9 @@ npm install -g @xai-official/grok
 ```
 
 Grok answers from your plan, never from an xAI API key, and its sessions run without tools (no shell, files, web or MCP), native `/acp` ones included. For an xAI API key, add `https://api.x.ai/v1` as a custom API provider instead.
+
+<a id="grok-connected-directly"></a>
+**Coding apps with a Grok plan.** They need their own tools, which the Grok CLI does not pass on. Turning on **HTTP OAuth** for the account (`http_oauth_enabled = true`) sends its `/v1/*` chats straight to xAI's plan endpoint, tools included. It is off for every Grok account until you turn it on. xAI hasn't said that apps like this one may do that, and it could limit or suspend your account. The Grok CLI must stay installed: it alone keeps the sign-in fresh, and still reads the usage and the model list. Details: [`docs/clients.md`](docs/clients.md).
 
 A configured entry is used exactly as written. `pill-router doctor` shows which binary each provider resolves to.
 

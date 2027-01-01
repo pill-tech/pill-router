@@ -25,7 +25,7 @@ use pill_router_core::signatures::{SignatureNamespace, ThoughtSignatureStore, si
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord, plausible_count};
 use pill_router_core::{
     AccountConfig, ApiDialect, CallerIdentity, ErrorCaller, OAuthCredential, RouterConfig,
-    SubscriptionProvider,
+    SecretString, SubscriptionProvider,
 };
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -62,6 +62,8 @@ use crate::speed;
 use crate::sse::{SseFrame, SseParser};
 use crate::state::{AccountLock, ProxyState};
 use crate::thinking;
+mod grok_direct;
+
 use crate::thinking::{
     SignatureCapture, producing_family, reply_family, sanitize_passthrough_json,
     sanitize_signatures,
@@ -1478,6 +1480,34 @@ fn remask_errors(mut events: Vec<StreamEvent>, mask: &[String]) -> Vec<StreamEve
     events
 }
 
+/// How the errors inside a reply are read, once and before anything else in
+/// the router sees them: the failover, the locks, the error log and the client
+/// all go by what [`ReplyErrors::settle`] makes of them.
+#[derive(Default)]
+pub(crate) struct ReplyErrors {
+    /// Client-controlled model names masked out of an error's text before it
+    /// is read as a limit ([`remask_errors`]).
+    mask: Vec<String>,
+    /// The reply of a Grok account asked directly: xAI's own rules decide
+    /// ([`grok_direct::settle_error`]), by what the attempt was sent with.
+    grok: Option<grok_direct::Asked>,
+}
+
+impl ReplyErrors {
+    fn settle(&self, events: Vec<StreamEvent>) -> Vec<StreamEvent> {
+        let mut events = remask_errors(events, &self.mask);
+        if let Some(asked) = &self.grok {
+            for ev in &mut events {
+                if let StreamEvent::Error { kind, message } = ev {
+                    (*kind, *message) =
+                        grok_direct::settle_error(*kind, message, &self.mask, asked);
+                }
+            }
+        }
+        events
+    }
+}
+
 pub(crate) enum Source {
     Sse {
         body: BoxStream<'static, Result<Bytes, reqwest::Error>>,
@@ -1485,16 +1515,13 @@ pub(crate) enum Source {
         decoder: Box<dyn Decoder>,
         done: bool,
         idle: std::time::Duration,
-        /// Client-controlled model names masked out of in-stream error
-        /// text before it is read as a limit ([`remask_errors`]).
-        mask: Vec<String>,
+        errors: ReplyErrors,
     },
     Json {
         body: Option<BoxStream<'static, Result<Bytes, reqwest::Error>>>,
         dialect: ApiDialect,
         idle: std::time::Duration,
-        /// As for [`Source::Sse`].
-        mask: Vec<String>,
+        errors: ReplyErrors,
     },
     Events(CanonicalStream),
 }
@@ -1508,7 +1535,7 @@ impl Source {
                 decoder,
                 done,
                 idle,
-                mask,
+                errors,
             } => {
                 if *done {
                     return None;
@@ -1534,7 +1561,7 @@ impl Source {
                             return Some(Err("upstream SSE frame too large".into()));
                         }
                         chunk.raw = Some(bytes);
-                        chunk.events = remask_errors(chunk.events, mask);
+                        chunk.events = errors.settle(chunk.events);
                         Some(Ok(chunk))
                     }
                     Some(Err(e)) => {
@@ -1552,7 +1579,7 @@ impl Source {
                         if chunk.events.is_empty() {
                             None
                         } else {
-                            chunk.events = remask_errors(chunk.events, mask);
+                            chunk.events = errors.settle(chunk.events);
                             Some(Ok(chunk))
                         }
                     }
@@ -1562,7 +1589,7 @@ impl Source {
                 body,
                 dialect,
                 idle,
-                mask,
+                errors,
             } => {
                 let mut b = body.take()?;
                 let mut buf = Vec::new();
@@ -1593,7 +1620,7 @@ impl Source {
                 };
                 let mut chunk = Chunk::new(
                     Some(Bytes::from(buf)),
-                    remask_errors(dialect::decode_json(*dialect, &v), mask),
+                    errors.settle(dialect::decode_json(*dialect, &v)),
                 );
                 chunk.redacted = dialect::redacted_in_json(*dialect, &v);
                 Some(Ok(chunk))
@@ -1952,6 +1979,9 @@ struct Tracker {
     /// an error. Dropped before that, the client left.
     ended: bool,
     capture: SignatureCapture,
+    /// The Grok account that answers directly: the encrypted reasoning in its
+    /// reply goes back to it alone.
+    grok_account: Option<String>,
     /// The message id the client received (`msg_...`, `chatcmpl-...`,
     /// `resp_...`), for joining the cache diagnostic log line with client
     /// transcripts.
@@ -2025,6 +2055,19 @@ impl Tracker {
             // Output without a neutral form: about one token.
             StreamEvent::Progress => self.output_bytes += BYTES_PER_TOKEN,
             StreamEvent::Error { .. } => self.ended = true,
+            StreamEvent::SignatureDelta { signature } => {
+                if let Some(id) = &self.grok_account {
+                    let now = self.state.router.now();
+                    let issued = &self.state.reasoning_issuer;
+                    issued.record(signature, id, now);
+                    // Removed meanwhile: nobody's, as what it issued before.
+                    // Looked at only now, so a removal either shows here or
+                    // has its own sweep still to come.
+                    if self.state.config.current().account(id).is_none() {
+                        issued.disown(id);
+                    }
+                }
+            }
             _ => {}
         }
         self.capture.observe(ev, self.ns, &self.state.signatures);
@@ -2362,6 +2405,15 @@ struct Target<'a> {
 }
 
 impl Target<'_> {
+    /// Whether this is a Grok account asked directly, not through its CLI
+    /// (a harness target has no upstream dialect).
+    fn is_direct_grok(&self) -> bool {
+        self.upstream_dialect.is_some()
+            && self
+                .account
+                .is_some_and(|a| a.provider == SubscriptionProvider::Grok)
+    }
+
     /// Expected producing family of this target's responses.
     fn family(&self) -> pill_router_core::ModelFamily {
         producing_family(
@@ -3821,6 +3873,23 @@ fn attempt_fail_reason(kind: ErrorKind, status: Option<StatusCode>) -> RouteSwit
     }
 }
 
+/// The error a drained (never sent) reply ended on, if it did: its kind, the
+/// error-event code and the message.
+fn drained_error(d: &Drained) -> Option<(ErrorKind, &'static str, String)> {
+    match d {
+        Drained::Truncated => Some((
+            ErrorKind::Transient,
+            "truncated_stream",
+            TRUNCATED_STREAM_MSG.to_string(),
+        )),
+        Drained::Done { assembled, .. } => assembled
+            .error
+            .as_ref()
+            .map(|(kind, msg)| (*kind, "mid_stream_error", msg.clone())),
+        Drained::TooLarge(_) => None,
+    }
+}
+
 /// Whether a drained (never sent) reply's failure is the target's, so the
 /// request may fail over: a stream cut short, or an in-stream error a retry
 /// elsewhere can get past. Returns the kind, the error-event code and the
@@ -3829,27 +3898,14 @@ fn attempt_fail_reason(kind: ErrorKind, status: Option<StatusCode>) -> RouteSwit
 /// and a reply too large to buffer would be on any target: those are
 /// answered, never failed over.
 fn drained_failover(d: &Drained) -> Option<(ErrorKind, &'static str, String)> {
-    match d {
-        Drained::Truncated => Some((
-            ErrorKind::Transient,
-            "truncated_stream",
-            TRUNCATED_STREAM_MSG.to_string(),
-        )),
-        Drained::Done { assembled, .. } => match &assembled.error {
-            Some((
-                kind @ (ErrorKind::QuotaExhausted
-                | ErrorKind::Transient
-                | ErrorKind::Auth
-                | ErrorKind::CreditReservation
-                | ErrorKind::CreditExhausted),
-                msg,
-            )) => Some((*kind, "mid_stream_error", msg.clone())),
-            Some((ErrorKind::Invalid | ErrorKind::Other | ErrorKind::CallerStalled, _)) | None => {
-                None
-            }
-        },
-        Drained::TooLarge(_) => None,
-    }
+    drained_error(d).filter(|(kind, ..)| match kind {
+        ErrorKind::QuotaExhausted
+        | ErrorKind::Transient
+        | ErrorKind::Auth
+        | ErrorKind::CreditReservation
+        | ErrorKind::CreditExhausted => true,
+        ErrorKind::Invalid | ErrorKind::Other | ErrorKind::CallerStalled => false,
+    })
 }
 
 /// The first typed error a harness stream yielded (lock kind, reset time),
@@ -3966,6 +4022,47 @@ impl Settle {
             }
             return;
         }
+        let direct_grok =
+            self.account_provider == Some(SubscriptionProvider::Grok) && !self.harness;
+        if let Some(id) = &self.account_id
+            && direct_grok
+            && grok_direct::cut_off(&self.state, id).is_some()
+        {
+            // No longer asked this way: logged, and held against nobody.
+            record_error(
+                &self.state,
+                self.caller,
+                ErrorProvenance::Upstream,
+                &self.model,
+                Some(&self.target_key),
+                None,
+                code,
+                msg,
+            );
+            if let Some(s) = &self.session {
+                let router = &self.state.router;
+                router.unbind_if_target(&self.model, s, &self.target_key);
+            }
+            return;
+        }
+        if let Some(id) = &self.account_id
+            && direct_grok
+            && grok_direct::refuses_model(kind, msg, &self.upstream_model)
+        {
+            // The plan lacks this model: the account serves its others.
+            grok_direct::keep_model_off(
+                &self.state,
+                self.caller,
+                (id, &self.target_key, &self.model),
+                None,
+                msg,
+            );
+            if let Some(s) = &self.session {
+                let router = &self.state.router;
+                router.unbind_if_target(&self.model, s, &self.target_key);
+            }
+            return;
+        }
         record_error(
             &self.state,
             self.caller,
@@ -3989,6 +4086,7 @@ impl Settle {
                     Some(ExecError::QuotaExhausted { reset_at }) => {
                         crate::backend::future_reset(reset_at, now)
                     }
+                    _ if direct_grok => pill_router_core::times::reset_in_text(msg, now),
                     _ => None,
                 };
                 let scoped = match (&self.account_id, self.account_provider) {
@@ -4778,6 +4876,8 @@ impl<'a> Engine<'a> {
     /// where they are).
     /// `extras`: what the provider takes besides
     /// ([`dialect::build_request_with`]).
+    /// `issuer`: the directly connected Grok account the body is for. What
+    /// another such account sealed goes to no one else.
     ///
     /// Also returns whether the router chose the body's `max_tokens` (a
     /// translation whose client set no cap); a client's own cap is never
@@ -4789,6 +4889,7 @@ impl<'a> Engine<'a> {
     /// A translation to Anthropic always streams upstream: a non-streaming
     /// client gets the reply assembled as JSON (see [`Self::mode_for`]), and
     /// the idle timeout, not the first-progress one, bounds a long answer.
+    #[allow(clippy::too_many_arguments)]
     async fn upstream_body(
         &mut self,
         dialect: ApiDialect,
@@ -4797,9 +4898,17 @@ impl<'a> Engine<'a> {
         passthrough: bool,
         inline_images: bool,
         extras: dialect::ChatExtras,
+        issuer: Option<&str>,
     ) -> Result<(Value, bool), BodyError> {
         self.strip_usage_chunk = false;
         self.thinking_recovered = false;
+        let state = self.state;
+        let now = state.router.now();
+        let any_sealed = !state.reasoning_issuer.is_empty();
+        let sealed_by_another = |sealed: &str| {
+            let by = any_sealed.then(|| state.reasoning_issuer.issuer(sealed, now));
+            by.flatten().is_some_and(|by| Some(by.as_str()) != issuer)
+        };
         if passthrough {
             let mut b = self.ctx.body.clone();
             if let Some(o) = b.as_object_mut() {
@@ -4819,6 +4928,7 @@ impl<'a> Engine<'a> {
                 upstream_model,
                 self.ctx.ns(),
                 &self.state.signatures,
+                sealed_by_another,
             ) > 0
                 || normalized;
             if dialect == ApiDialect::OpenaiChat && self.ctx.client_stream {
@@ -4843,6 +4953,11 @@ impl<'a> Engine<'a> {
             self.ctx.ns(),
             &self.state.signatures,
         ) > 0;
+        // After the signatures are looked up, which may bring one back.
+        if any_sealed {
+            let dropped = thinking::drop_sealed_signatures(&mut c, sealed_by_another);
+            self.sanitizer_modified |= dropped > 0;
+        }
         self.prefetch_media(
             &mut c,
             wire,
@@ -5382,6 +5497,10 @@ impl<'a> Engine<'a> {
             input_estimate: self.ctx.body_len as u64 / BYTES_PER_TOKEN,
             ended: false,
             capture: SignatureCapture::new(producer).on_wire(t.upstream_dialect),
+            grok_account: t
+                .account
+                .filter(|_| t.is_direct_grok())
+                .map(|a| a.id.clone()),
             message_id: None,
             translated: matches!(mode, Mode::Translate),
             diag: diag.clone(),
@@ -5637,6 +5756,20 @@ impl<'a> Engine<'a> {
                 )
                 .await;
                 tracker.ended = true;
+                // A Grok account no longer asked directly is blamed for no
+                // error, and none of them is the answer.
+                let cut_off = drained_error(&drained)
+                    .filter(|_| t.is_direct_grok())
+                    .and_then(|e| Some((e, grok_direct::cut_off(&state, &t.account?.id)?)));
+                if let Some(((kind, code, msg), why)) = cut_off
+                    && !self.shut_down()
+                {
+                    settle.penalize(kind, code, &msg);
+                    self.request_guard = tracker._request.take();
+                    tracker.failed_over = true;
+                    drop(tracker);
+                    return Outcome::Next(why.into());
+                }
                 // Nothing reached the client yet: a retryable failure moves
                 // the request on to the next target instead of answering it.
                 if let Some((kind, code, msg)) = drained_failover(&drained) {
@@ -5650,8 +5783,14 @@ impl<'a> Engine<'a> {
                         drop(tracker);
                         return Outcome::Client(shutdown_cut_response(client));
                     }
-                    self.note_failed_attempt(kind, None);
-                    self.note_attempt_fail(attempt_fail_reason(kind, None));
+                    let lacks_model = t.is_direct_grok()
+                        && grok_direct::refuses_model(kind, &msg, &t.upstream_model);
+                    // As for the same refusal before commit: no failure of
+                    // the account's.
+                    if !lacks_model {
+                        self.note_failed_attempt(kind, None);
+                        self.note_attempt_fail(attempt_fail_reason(kind, None));
+                    }
                     // The request is still in flight on its next target.
                     self.request_guard = tracker._request.take();
                     tracker.failed_over = true;
@@ -5662,6 +5801,9 @@ impl<'a> Engine<'a> {
                         code,
                         "non-streaming reply failed before reaching the client; failing over"
                     );
+                    if lacks_model {
+                        return self.grok_model_unsupported();
+                    }
                     return Outcome::Next(msg);
                 }
                 // A harness that turned its speed down while the reply was
@@ -5717,7 +5859,7 @@ impl<'a> Engine<'a> {
         dialect: ApiDialect,
         timeouts: Timeouts,
         deadline: tokio::time::Instant,
-        mask: Vec<String>,
+        errors: ReplyErrors,
     ) -> Result<(Source, BodyKind), String> {
         let stream = resp.bytes_stream().boxed();
         let (kind, body) = match tokio::time::timeout_at(deadline, sniff_body(stream)).await {
@@ -5732,13 +5874,13 @@ impl<'a> Engine<'a> {
                 decoder: dialect::decoder_for(dialect),
                 done: false,
                 idle,
-                mask,
+                errors,
             },
             BodyKind::Json => Source::Json {
                 body: Some(body),
                 dialect,
                 idle,
-                mask,
+                errors,
             },
             BodyKind::Unknown => {
                 // Empty or unrecognized: decode as SSE so an empty body reads as an empty stream.
@@ -5748,7 +5890,7 @@ impl<'a> Engine<'a> {
                     decoder: dialect::decoder_for(dialect),
                     done: false,
                     idle,
-                    mask,
+                    errors,
                 }
             }
         };
@@ -5823,6 +5965,8 @@ impl<'a> Engine<'a> {
         mut left: Option<&mut LeftCharge>,
         timeouts: Timeouts,
         deadline: tokio::time::Instant,
+        // The access tokens a Grok account was asked directly with.
+        grok_tokens: &[SecretString],
     ) -> Result<Outcome, (ErrorKind, Option<StatusCode>, HeaderMap, String)> {
         let dialect = t.upstream_dialect.expect("http target has a dialect");
         match sent {
@@ -5833,14 +5977,20 @@ impl<'a> Engine<'a> {
             }
             Sent::Ok(resp) => {
                 let request_id = upstream_request_id(resp.headers());
-                // Every model name the client controls in this attempt.
-                let mask = vec![
-                    self.ctx.model.clone(),
-                    self.plan.model.clone(),
-                    t.upstream_model.clone(),
-                ];
+                let errors = ReplyErrors {
+                    // Every model name the client controls in this attempt.
+                    mask: vec![
+                        self.ctx.model.clone(),
+                        self.plan.model.clone(),
+                        t.upstream_model.clone(),
+                    ],
+                    grok: t.is_direct_grok().then(|| grok_direct::Asked {
+                        tokens: grok_tokens.to_vec(),
+                        model: t.upstream_model.clone(),
+                    }),
+                };
                 let (mut source, sniffed) = self
-                    .http_source(resp, dialect, timeouts, deadline, mask)
+                    .http_source(resp, dialect, timeouts, deadline, errors)
                     .await
                     .map_err(|e| (ErrorKind::Transient, None, HeaderMap::new(), e))?;
                 let require_progress = !self.ctx.endpoint.is_json_passthrough();
@@ -6039,6 +6189,7 @@ impl<'a> Engine<'a> {
                 passthrough,
                 p.transforms.inline_remote_images && !search,
                 extras,
+                None,
             )
             .await
         {
@@ -6224,6 +6375,7 @@ impl<'a> Engine<'a> {
                         left.as_mut(),
                         timeouts,
                         deadline,
+                        &[],
                     )
                     .await;
                 if let Some(l) = &mut left {
@@ -6666,6 +6818,9 @@ impl<'a> Engine<'a> {
     /// `client_tools`: the request carries client-side tools, which the
     /// harness backend cannot run, so it never falls back there.
     async fn attempt_oauth(&mut self, acct: &'a AccountConfig, client_tools: bool) -> Outcome {
+        if acct.provider == SubscriptionProvider::Grok {
+            return self.attempt_grok(acct).await;
+        }
         let key = account_key(&acct.id);
         self.trying(&key, Transport::Http);
         // Compaction or web search: JSON passthrough no harness can take.
@@ -6818,6 +6973,7 @@ impl<'a> Engine<'a> {
                 passthrough,
                 false,
                 dialect::ChatExtras::default(),
+                None,
             )
             .await
         {
@@ -6994,6 +7150,7 @@ impl<'a> Engine<'a> {
                     None,
                     timeouts,
                     deadline,
+                    &[],
                 )
                 .await;
             if let Err((kind, status, _, text)) = &result
@@ -9780,7 +9937,7 @@ fn redact_target_names(cfg: &RouterConfig, requested: &str, canonical: &str, tex
 /// every API provider's id, name and upstream model ids; every route's
 /// canonical model id and its tiers' harness model ids; `canonical`; the
 /// host of every API provider's base URL and of the quota pollers'
-/// Anthropic and OpenAI base URLs, and the path of each such base URL that
+/// Anthropic, OpenAI and Grok base URLs, and the path of each such base URL that
 /// holds a segment not in [`GENERIC_PATH_SEGMENTS`]. Trimmed, never empty,
 /// never `requested` (ASCII case aside), each once, the longest first (so a
 /// name never leaves part of a longer one).
@@ -9792,6 +9949,7 @@ fn target_names(cfg: &RouterConfig, requested: &str, canonical: &str) -> Vec<Str
     let mut base_urls: Vec<&str> = vec![
         cfg.pollers.anthropic_base_url.as_str(),
         cfg.pollers.openai_base_url.as_str(),
+        cfg.pollers.grok_base_url.as_str(),
     ];
     for p in &cfg.api_providers {
         names.extend([p.id.clone(), p.name.clone()]);
@@ -12676,7 +12834,7 @@ mod tests {
             decoder: dialect::decoder_for(ApiDialect::OpenaiResponses),
             done: false,
             idle: std::time::Duration::from_secs(5),
-            mask: Vec::new(),
+            errors: ReplyErrors::default(),
         }
     }
 
@@ -12787,7 +12945,7 @@ mod tests {
             decoder: dialect::decoder_for(ApiDialect::OpenaiChat),
             done: false,
             idle: std::time::Duration::from_secs(5),
-            mask: Vec::new(),
+            errors: ReplyErrors::default(),
         };
         let d = drain(&mut src, false, 4 * 1024).await;
         assert!(matches!(d, Drained::TooLarge(_)));
@@ -12832,7 +12990,7 @@ mod tests {
             body: Some(futures::stream::iter(parts).boxed()),
             dialect: ApiDialect::OpenaiResponses,
             idle: std::time::Duration::from_secs(5),
-            mask: Vec::new(),
+            errors: ReplyErrors::default(),
         }
     }
 
@@ -12918,7 +13076,7 @@ mod tests {
             decoder: dialect::decoder_for(dialect),
             done: false,
             idle: std::time::Duration::from_secs(5),
-            mask: Vec::new(),
+            errors: ReplyErrors::default(),
         }
     }
 

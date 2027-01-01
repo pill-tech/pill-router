@@ -43,6 +43,55 @@ pub fn time_from(now: DateTime<Utc>, by: Duration) -> Option<DateTime<Utc>> {
     now.checked_add_signed(by)
 }
 
+/// When a quota banner says the limit resets "in 3 days, 59 minutes" (or
+/// "resets in 1 day, 2 hours, 5 minutes", "reset in 45 minutes", ...), the
+/// moment that happens counted from `now`. Units are days, hours, minutes and
+/// seconds (singular or plural, case-insensitive), separated by commas,
+/// "and" or whitespace. `None` when no such phrase is found, the duration is
+/// zero, or it is more than 366 days.
+pub fn reset_in_text(text: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let lower = text.to_ascii_lowercase();
+    let rest = lower.match_indices("reset").find_map(|(i, _)| {
+        let after = &lower[i + "reset".len()..];
+        let after = after.strip_prefix('s').unwrap_or(after);
+        let trimmed = after.trim_start();
+        if trimmed.len() == after.len() {
+            return None;
+        }
+        trimmed
+            .strip_prefix("in")
+            .filter(|r| r.starts_with(char::is_whitespace))
+    })?;
+    let mut words = rest
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|w| !w.is_empty());
+    let mut total: i64 = 0;
+    while let Some(word) = words.next() {
+        if word == "and" {
+            continue;
+        }
+        let Ok(n) = word.parse::<u32>() else { break };
+        let Some(raw_unit) = words.next() else { break };
+        let unit = raw_unit.trim_end_matches(|c: char| !c.is_ascii_alphabetic());
+        let secs: i64 = match unit {
+            "day" | "days" => 86_400,
+            "hour" | "hours" => 3_600,
+            "minute" | "minutes" => 60,
+            "second" | "seconds" => 1,
+            _ => break,
+        };
+        total = total.checked_add(i64::from(n).checked_mul(secs)?)?;
+        // A sentence ends the duration.
+        if raw_unit.ends_with('.') {
+            break;
+        }
+    }
+    if total <= 0 {
+        return None;
+    }
+    time_from(now, Duration::try_seconds(total)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -167,6 +167,7 @@ export function SwitchRow({
   onChange,
   disabled,
   agentConfirm,
+  confirmOn,
   children,
 }: {
   label: string
@@ -175,21 +176,41 @@ export function SwitchRow({
   disabled?: boolean
   /** Marks the switch `data-agent-confirm`, so an agent's step on it needs the person at the screen. */
   agentConfirm?: string
+  /**
+   * Asked before the switch goes on, never before it goes off. It stays off until `onConfirm` succeeds. The question
+   * opens on Cancel, so a second press of the key that asked it is no yes.
+   */
+  confirmOn?: { title: string; description: ReactNode; confirmLabel: string; agentNote?: string; onConfirm: () => Promise<unknown> }
   children?: ReactNode
 }) {
+  const [asking, setAsking] = useState(false)
+  const [error, setError] = useState<string | null>(null)
   return (
-    <label className="switch-row">
-      <Switch
-        aria-label={label}
-        checked={checked}
-        disabled={disabled}
-        data-agent-confirm={agentConfirm}
-        onCheckedChange={(v) => void onChange(v)}
-      >
-        <SwitchThumb />
-      </Switch>
-      {children ? <span aria-hidden="true">{children}</span> : <span aria-hidden="true">{label}</span>}
-    </label>
+    <>
+      <label className="switch-row">
+        <Switch
+          aria-label={label}
+          checked={checked}
+          disabled={disabled}
+          data-agent-confirm={agentConfirm}
+          onCheckedChange={(v) => {
+            if (v && confirmOn) {
+              setError(null)
+              setAsking(true)
+            } else void onChange(v)
+          }}
+        >
+          <SwitchThumb />
+        </Switch>
+        {children ? <span aria-hidden="true">{children}</span> : <span aria-hidden="true">{label}</span>}
+      </label>
+      {confirmOn ? (
+        <AlertDialog open={asking} onOpenChange={setAsking}>
+          <AlertDialogBackdrop />
+          <ConfirmContent {...confirmOn} startOnCancel error={error} setError={setError} />
+        </AlertDialog>
+      ) : null}
+    </>
   )
 }
 
@@ -247,6 +268,66 @@ export function Pick({
   )
 }
 
+/** What a confirmation asks, and its two answers. An error keeps it open and is shown in it. */
+function ConfirmContent({
+  title,
+  description,
+  confirmLabel,
+  onConfirm,
+  agentNote,
+  startOnCancel,
+  error,
+  setError,
+}: {
+  title: string
+  description?: ReactNode
+  confirmLabel: string
+  onConfirm: () => Promise<unknown>
+  agentNote?: string
+  /** Opens with the focus on Cancel instead of the first button. */
+  startOnCancel?: boolean
+  error: string | null
+  setError: (e: string | null) => void
+}) {
+  const cancel = useRef<HTMLButtonElement>(null)
+  return (
+    <AlertDialogContent initialFocus={startOnCancel ? () => cancel.current : undefined}>
+      <div className="dlg-head">
+        <div>
+          <AlertDialogTitle>{title}</AlertDialogTitle>
+          {description ? <AlertDialogDescription>{description}</AlertDialogDescription> : null}
+        </div>
+      </div>
+      {error ? (
+        <p className="inline-err" role="alert">
+          {error}
+        </p>
+      ) : null}
+      <div className="dlg-actions">
+        <AlertDialogClose
+          className="btn btn-inv"
+          value="confirm"
+          data-agent-confirm={agentNote ?? title}
+          action={async () => {
+            setError(null)
+            try {
+              await onConfirm()
+            } catch (e) {
+              setError(errorMessage(e))
+              throw e
+            }
+          }}
+        >
+          {confirmLabel}
+        </AlertDialogClose>
+        <AlertDialogClose ref={cancel} className="btn btn-ghost">
+          Cancel
+        </AlertDialogClose>
+      </div>
+    </AlertDialogContent>
+  )
+}
+
 export function Confirm({
   trigger,
   triggerClass = "btn btn-sm",
@@ -283,38 +364,7 @@ export function Confirm({
         {trigger}
       </AlertDialogTrigger>
       <AlertDialogBackdrop />
-      <AlertDialogContent>
-        <div className="dlg-head">
-          <div>
-            <AlertDialogTitle>{title}</AlertDialogTitle>
-            {description ? <AlertDialogDescription>{description}</AlertDialogDescription> : null}
-          </div>
-        </div>
-        {error ? (
-          <p className="inline-err" role="alert">
-            {error}
-          </p>
-        ) : null}
-        <div className="dlg-actions">
-          <AlertDialogClose
-            className="btn btn-inv"
-            value="confirm"
-            data-agent-confirm={agentNote ?? title}
-            action={async () => {
-              setError(null)
-              try {
-                await onConfirm()
-              } catch (e) {
-                setError(errorMessage(e))
-                throw e
-              }
-            }}
-          >
-            {confirmLabel}
-          </AlertDialogClose>
-          <AlertDialogClose className="btn btn-ghost">Cancel</AlertDialogClose>
-        </div>
-      </AlertDialogContent>
+      <ConfirmContent {...{ title, description, confirmLabel, onConfirm, agentNote, error, setError }} />
     </AlertDialog>
   )
 }

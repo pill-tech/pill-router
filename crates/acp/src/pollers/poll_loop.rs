@@ -888,9 +888,10 @@ impl PollerLoop {
     ) -> Result<Option<OAuthCredential>, PollError> {
         let refresher = self.refresher.lock().clone();
         if let Some(r) = refresher {
-            // ACP-only providers never go through the OAuth refresher, and an
-            // expired vault timestamp is not a sign-in signal for them.
-            if account.provider.supports_http_oauth() {
+            // Providers whose harness renews its own credential never go through
+            // the OAuth refresher, and an expired vault timestamp is not a
+            // sign-in signal for them.
+            if account.provider.renews_over_http() {
                 match r.fresh(&account.id).await {
                     Ok(c) => return Ok(Some(c)),
                     Err(e) if e.to_string().contains("needs_signin") => return Ok(None),

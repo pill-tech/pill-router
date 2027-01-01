@@ -383,7 +383,8 @@ pub fn bootstrap_with(
 
     let harness = Arc::new(
         HarnessManager::new(config.clone(), db.clone(), vault.clone(), data_dir.clone())
-            .with_prompt_caps(pool.prompt_caps().clone()),
+            .with_prompt_caps(pool.prompt_caps().clone())
+            .with_cli_versions(pool.cli_versions().clone()),
     );
     let acp = AcpRouter::new(config.clone(), pool.clone(), db.clone(), harness.clone());
     let mut pollers = PollerLoop::default_pollers(&config, &data_dir, http.clone(), &db, &vault);
@@ -415,6 +416,17 @@ pub fn bootstrap_with(
     oauth_refresher.set_live_probe(Arc::new(move |id: &str| {
         live.upgrade().is_some_and(|h| h.is_live(id))
     }));
+    // A Grok CLI is the only one that renews its account's token: it is asked
+    // to when a request is about to go to xAI with one that ends soon.
+    let clis = Arc::downgrade(&harness);
+    oauth_refresher.set_cli_renewal(Arc::new(move |id: String| {
+        let harness = clis.upgrade();
+        Box::pin(async move {
+            let harness = harness
+                .ok_or_else(|| pill_router_core::CoreError::Invalid("shutting down".into()))?;
+            pill_router_acp::grok::renew_sign_in(&harness, &id).await
+        })
+    }));
     let refresher: Arc<dyn CredentialRefresher> = Arc::new(oauth_refresher);
     poller.set_refresher(refresher.clone());
     let signin = Arc::new(SigninManager::new(
@@ -442,6 +454,17 @@ pub fn bootstrap_with(
     // the router's own doing, never the upstream's.
     deps.shutdown = Some(harness.shutdown_flag().clone());
     let proxy = ProxyState::new(deps);
+    // A token xAI refused directly: the ordinary check asks the account's CLI,
+    // which then renews its sign-in or gives it up.
+    let checks = Arc::downgrade(&poller);
+    proxy.set_account_check(Arc::new(move |id: &str| {
+        if let Some(poller) = checks.upgrade() {
+            let id = id.to_string();
+            tokio::spawn(async move {
+                let _ = poller.account_health_check(&id).await;
+            });
+        }
+    }));
 
     let executor = Arc::new(
         RedemptionExecutor::new(db.clone())

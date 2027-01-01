@@ -2,21 +2,25 @@
 
 mod common;
 
+use chrono::Utc;
 use common::{Client, Env, chunk_texts, env_with, wait_until};
 use futures::StreamExt;
 use pill_router_acp::harness::provider_command;
 use pill_router_acp::signin::SigninSettings;
 use pill_router_acp::{
-    AcpError, CatalogSync, GrokPoller, PollerLoop, PollerRegistry, ProbeModels, PromptEvent,
-    PromptEvents, QuotaPoller, RefreshScope, SigninKind, SigninManager, TurnUsage, TurnWishes,
-    probe_account_with,
+    AcpError, CatalogSync, GrokPoller, OAuthRefresher, PollerLoop, PollerRegistry, ProbeModels,
+    PromptEvent, PromptEvents, QuotaPoller, RefreshScope, SigninKind, SigninManager, TurnUsage,
+    TurnWishes, probe_account_with,
 };
 use pill_router_core::account_health::ProbeErrorClass;
 use pill_router_core::catalog::{DiscoveredEntry, DiscoveredSourceKind};
 use pill_router_core::config::{AccountConfig, HarnessBinary};
 use pill_router_core::quota::BucketKind;
 use pill_router_core::routing::{HarnessRejection, LockKind, account_key, account_model_key};
-use pill_router_core::{OAuthCredential, OutboundClient, RouterConfig, SubscriptionProvider};
+use pill_router_core::{
+    CoreError, CredentialRefresher, OAuthCredential, OutboundClient, RouterConfig,
+    SubscriptionProvider,
+};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1578,4 +1582,344 @@ async fn signing_in_again_moves_new_sessions_to_the_new_account() {
     let s = m.start(GROK, "", Some("g1")).await.unwrap();
     complete(&m, &s.flow_id).await.unwrap();
     assert!(Arc::ptr_eq(&second, &e.harness.current("g1").unwrap()));
+}
+
+// -------------------------------------------- connected to xAI directly
+
+/// `g1` connected directly, with a token that ends in `left` seconds.
+fn direct_env(left: i64) -> Env {
+    let e = grok_env();
+    e.config
+        .update(|c| {
+            c.accounts[0].http_oauth_enabled = true;
+            Ok(())
+        })
+        .unwrap();
+    token_ends(&e, "at-1", left);
+    e
+}
+
+fn token_ends(e: &Env, key: &str, left: i64) {
+    let ends = Utc::now() + chrono::Duration::seconds(left);
+    let with = format!("\"expires_at\":\"{}\", \"auth_mode\"", ends.to_rfc3339());
+    let text = auth_text(key, "user-1").replace("\"auth_mode\"", &with);
+    set(e, "g1", ".grok/auth.json", &text);
+}
+
+/// The refresher as the server sets it up. Every token endpoint it knows is
+/// one that fails the test.
+fn refresher(e: &Env) -> OAuthRefresher {
+    let mut s = SigninSettings::default();
+    for ep in [&mut s.claude_code, &mut s.codex, &mut s.antigravity] {
+        ep.token_url = "http://127.0.0.1:9/never".into();
+    }
+    let http = OutboundClient::new(Duration::from_secs(5));
+    let (config, db, vault) = (e.config.clone(), e.db.clone(), e.vault.clone());
+    let rf = OAuthRefresher::new(config, db, vault, e.dir.path(), http, s);
+    let harness = Arc::downgrade(&e.harness);
+    rf.set_cli_renewal(Arc::new(move |id: String| {
+        let harness = harness.upgrade().unwrap();
+        Box::pin(async move { pill_router_acp::grok::renew_sign_in(&harness, &id).await })
+    }));
+    rf
+}
+
+/// The access token in a credential: what a request would be sent with.
+fn key_of(c: &OAuthCredential) -> String {
+    let t = pill_router_core::grok::token(c.access_token.expose()).unwrap();
+    t.key.expose().to_string()
+}
+
+fn asked(e: &Env) -> usize {
+    requests(e, "g1", "_x.ai/auth/getBearerToken").len()
+}
+
+fn renewed(e: &Env) -> usize {
+    let text = std::fs::read_to_string(e.home(GROK, "g1").join("mock-renewals"));
+    text.unwrap_or_default().lines().count()
+}
+
+/// The CLI is up, whatever becomes of its token then.
+async fn start_cli(e: &Env) {
+    e.harness.child(&account(e, "g1")).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_token_with_time_left_is_used_without_the_cli() {
+    for left in [3600, 301 + 30] {
+        let e = direct_env(left);
+        assert_eq!(key_of(&refresher(&e).fresh("g1").await.unwrap()), "at-1");
+        assert!(!e.home(GROK, "g1").join("mock-starts").exists());
+    }
+    // One that does not say when it ends counts until xAI refuses it.
+    let e = direct_env(3600);
+    sign_in(&e, "g1", "at-1", "user-1");
+    assert_eq!(key_of(&refresher(&e).fresh("g1").await.unwrap()), "at-1");
+    assert!(!e.home(GROK, "g1").join("mock-starts").exists());
+}
+
+#[tokio::test]
+async fn a_token_about_to_end_is_renewed_by_the_cli_and_read_from_its_file() {
+    for left in [240, -60] {
+        // A CLI that runs is asked; one that starts renews it by itself.
+        for running in [true, false] {
+            let e = direct_env(3600);
+            if running {
+                start_cli(&e).await;
+            }
+            token_ends(&e, "at-1", left);
+            let c = refresher(&e).fresh("g1").await.unwrap();
+            assert_eq!(key_of(&c), "at-renewed", "{left} {running}");
+            assert_eq!((asked(&e), renewed(&e)), (1, 1), "{left} {running}");
+            let file = std::fs::read_to_string(auth_file(&e, "g1")).unwrap();
+            assert_eq!(c.access_token.expose(), file);
+            assert_eq!(vault_text(&e, "g1"), Some(file));
+        }
+    }
+}
+
+/// The CLI renews by its own clock. A token it keeps is used while it counts,
+/// and it is not asked again for every request.
+#[tokio::test]
+async fn a_token_the_cli_keeps_is_used_and_not_asked_about_again() {
+    let e = direct_env(240);
+    set(&e, "g1", "mock-bearer", "keep");
+    let rf = refresher(&e);
+    for _ in 0..3 {
+        assert_eq!(key_of(&rf.fresh("g1").await.unwrap()), "at-1");
+    }
+    assert_eq!((asked(&e), renewed(&e)), (1, 0));
+    // Another token is another question.
+    token_ends(&e, "at-2", 200);
+    assert_eq!(key_of(&rf.fresh("g1").await.unwrap()), "at-2");
+    assert_eq!(asked(&e), 2);
+    // So is the same one of an account that was removed since.
+    rf.forget("g1");
+    rf.fresh("g1").await.unwrap();
+    assert_eq!(asked(&e), 3);
+}
+
+#[tokio::test]
+async fn a_token_the_cli_only_names_is_never_used() {
+    let e = direct_env(240);
+    set(&e, "g1", "mock-bearer", "lies");
+    assert_eq!(key_of(&refresher(&e).fresh("g1").await.unwrap()), "at-1");
+    token_ends(&e, "at-2", -60);
+    let err = refresher(&e).fresh("g1").await.unwrap_err();
+    assert!(!err.to_string().contains("at-"), "{err}");
+}
+
+/// Only a CLI that is signed out makes for a needed sign-in. Until then a
+/// token that still counts is used, and one that has ended never is.
+#[tokio::test]
+async fn a_failed_renewal_uses_what_still_counts_and_nothing_else() {
+    for mode in ["down", "missing", "no cli"] {
+        for left in [240, -60] {
+            let e = direct_env(left);
+            set(&e, "g1", "mock-bearer", mode);
+            if mode == "no cli" {
+                e.config
+                    .update(|c| {
+                        c.harness.binaries.get_mut(&GROK).unwrap().path = "/no/such/grok".into();
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            let got = refresher(&e).fresh("g1").await;
+            if left > 0 {
+                assert_eq!(key_of(&got.unwrap()), "at-1", "{mode}");
+                continue;
+            }
+            let err = got.unwrap_err();
+            assert!(matches!(err, CoreError::Invalid(_)), "{mode}: {err}");
+            assert!(!err.to_string().contains("at-1"), "{mode}: {err}");
+            assert_eq!(err.to_string().contains("update it"), mode == "missing");
+        }
+    }
+    for left in [240, -60] {
+        let e = direct_env(left);
+        set(&e, "g1", "mock-bearer", "refused");
+        let rf = refresher(&e);
+        for _ in 0..2 {
+            let err = rf.fresh("g1").await.unwrap_err();
+            assert!(matches!(err, CoreError::NoCredential(_)), "{err}");
+        }
+        // The dead sign-in in the vault is not put back.
+        assert_eq!(std::fs::read_to_string(auth_file(&e, "g1")).unwrap(), "{}");
+    }
+}
+
+#[tokio::test]
+async fn a_file_without_a_plan_token_of_xai_gives_none_and_says_nothing_of_the_sign_in() {
+    let e = direct_env(3600);
+    let rf = refresher(&e);
+    for text in [
+        auth_text("at-1", "u").replace("https://auth.x.ai", "https://auth.example.test"),
+        "{\"https://auth.x.ai::mock\": {\"key\": \"at".to_string(),
+    ] {
+        set(&e, "g1", ".grok/auth.json", &text);
+        let err = rf.fresh("g1").await.unwrap_err();
+        assert!(matches!(err, CoreError::Invalid(_)), "{text}: {err}");
+    }
+    // Nor does one that is there and cannot be read.
+    std::fs::write(auth_file(&e, "g1"), b"{\"\xff\": 1}").unwrap();
+    let err = rf.fresh("g1").await.unwrap_err();
+    assert!(matches!(err, CoreError::Invalid(_)), "{err}");
+    std::fs::remove_file(auth_file(&e, "g1")).unwrap();
+    std::fs::create_dir(auth_file(&e, "g1")).unwrap();
+    let err = rf.fresh("g1").await.unwrap_err();
+    assert!(matches!(err, CoreError::Invalid(_)), "{err}");
+    std::fs::remove_dir(auth_file(&e, "g1")).unwrap();
+    let api_key = r#"{"xai::api_key": {"key": "xai-1", "auth_mode": "api_key"}}"#;
+    set(&e, "g1", ".grok/auth.json", api_key);
+    let err = rf.fresh("g1").await.unwrap_err();
+    assert!(matches!(err, CoreError::NoCredential(_)), "{err}");
+}
+
+#[tokio::test]
+async fn six_requests_at_once_ask_the_cli_once() {
+    for mode in [None, Some("down")] {
+        let e = direct_env(3600);
+        start_cli(&e).await;
+        token_ends(&e, "at-1", -60);
+        set(&e, "g1", "mock-bearer-ms", "300");
+        if let Some(mode) = mode {
+            set(&e, "g1", "mock-bearer", mode);
+        }
+        let rf = refresher(&e);
+        let all = futures::future::join_all((0..6).map(|_| rf.fresh("g1"))).await;
+        for got in all {
+            assert_eq!(got.is_ok(), mode.is_none(), "{got:?}");
+        }
+        assert_eq!(asked(&e), 1, "{mode:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_renewal_ends_without_its_caller() {
+    let e = direct_env(3600);
+    start_cli(&e).await;
+    token_ends(&e, "at-1", 240);
+    set(&e, "g1", "mock-bearer-ms", "400");
+    let rf = refresher(&e);
+    let caller = {
+        let rf = rf.clone();
+        tokio::spawn(async move { rf.fresh("g1").await })
+    };
+    wait_until("the question", || asked(&e) == 1).await;
+    caller.abort();
+    // The next one waits for its answer, and needs no other.
+    assert_eq!(key_of(&rf.fresh("g1").await.unwrap()), "at-renewed");
+    assert_eq!((asked(&e), renewed(&e)), (1, 1));
+    let file = std::fs::read_to_string(auth_file(&e, "g1")).unwrap();
+    assert_eq!(vault_text(&e, "g1"), Some(file));
+}
+
+#[tokio::test]
+async fn what_becomes_of_the_account_wins_over_its_renewal() {
+    // Signed in again meanwhile: the new sign-in is used.
+    let e = direct_env(3600);
+    start_cli(&e).await;
+    token_ends(&e, "at-1", -60);
+    set(&e, "g1", "mock-bearer", "keep");
+    set(&e, "g1", "mock-bearer-ms", "400");
+    let rf = refresher(&e);
+    let ask = |rf: &OAuthRefresher| {
+        let rf = rf.clone();
+        tokio::spawn(async move { rf.fresh("g1").await })
+    };
+    let caller = ask(&rf);
+    wait_until("the question", || asked(&e) == 1).await;
+    token_ends(&e, "at-new", 3600);
+    assert_eq!(key_of(&caller.await.unwrap().unwrap()), "at-new");
+
+    // Removed meanwhile: no token, and nothing is stored for it again.
+    token_ends(&e, "at-2", -60);
+    set(&e, "g1", "mock-bearer", "at-3");
+    let caller = ask(&rf);
+    wait_until("the question", || asked(&e) == 2).await;
+    e.config
+        .update(|c| {
+            c.accounts.retain(|a| a.id != "g1");
+            c.models.clear();
+            Ok(())
+        })
+        .unwrap();
+    let before = vault_text(&e, "g1");
+    let err = caller.await.unwrap().unwrap_err();
+    assert!(matches!(err, CoreError::NotFound(_)), "{err}");
+    assert_eq!(vault_text(&e, "g1"), before);
+}
+
+#[tokio::test]
+async fn a_refused_token_is_read_again_then_asked_about_once() {
+    let e = direct_env(3600);
+    let rf = refresher(&e);
+    let sent = rf.fresh("g1").await.unwrap();
+    let sent = sent.access_token.expose();
+    // The CLI wrote a new one meanwhile: no question.
+    token_ends(&e, "at-2", 3600);
+    let c = rf.refresh_after_unauthorized("g1", sent).await.unwrap();
+    assert_eq!((key_of(&c).as_str(), asked(&e)), ("at-2", 0));
+    // One that has ended meanwhile is no better than the refused one.
+    token_ends(&e, "at-old", -60);
+    let err = rf.refresh_after_unauthorized("g1", sent).await.unwrap_err();
+    assert!(matches!(err, CoreError::Invalid(_)), "{err}");
+    token_ends(&e, "at-2", 3600);
+    // It has no other: one question, however many requests were refused. The
+    // file around the same token does not count as another.
+    let sent = c.access_token.expose().replace("\n", " ");
+    for _ in 0..3 {
+        let c = rf.refresh_after_unauthorized("g1", &sent).await.unwrap();
+        assert_eq!((key_of(&c).as_str(), asked(&e)), ("at-2", 1));
+    }
+    // A CLI that does have another gives it.
+    let e = direct_env(3600);
+    set(&e, "g1", "mock-bearer", "at-9");
+    let rf = refresher(&e);
+    let sent = rf.fresh("g1").await.unwrap();
+    let c = rf
+        .refresh_after_unauthorized("g1", sent.access_token.expose())
+        .await
+        .unwrap();
+    assert_eq!(key_of(&c), "at-9");
+}
+
+#[tokio::test]
+async fn an_account_behind_its_cli_is_never_asked_about_its_token() {
+    let e = direct_env(-60);
+    e.config
+        .update(|c| {
+            c.accounts[0].http_oauth_enabled = false;
+            Ok(())
+        })
+        .unwrap();
+    let rf = refresher(&e);
+    let before = vault_text(&e, "g1");
+    // Nor is its token given out, or anything stored for it.
+    for got in [
+        rf.fresh("g1").await,
+        rf.refresh_after_unauthorized("g1", &auth_text("at-1", "user-1"))
+            .await,
+    ] {
+        let err = got.unwrap_err();
+        assert!(matches!(err, CoreError::Compliance(_)), "{err}");
+    }
+    assert_eq!(vault_text(&e, "g1"), before);
+    assert!(!e.home(GROK, "g1").join("mock-starts").exists());
+}
+
+#[tokio::test]
+async fn a_sign_in_connects_directly_only_when_the_caller_says_so() {
+    let e = grok_env();
+    let m = logins(&e);
+    for (label, choice, want) in [
+        ("Plain", None, false),
+        ("Off", Some(false), false),
+        ("On", Some(true), true),
+    ] {
+        let s = m.start_with(GROK, label, None, choice).await.unwrap();
+        let r = complete(&m, &s.flow_id).await.unwrap();
+        assert_eq!(account(&e, &r.account_id).http_oauth_enabled, want);
+    }
 }

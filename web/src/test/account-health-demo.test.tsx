@@ -32,7 +32,7 @@ const kv = (sec: HTMLElement, label: string) => within(sec).getByText(label, { s
 
 describe("the ?demo=health QA scenario", () => {
   test("is a demo scenario of its own", () => {
-    expect(DEMO_VALUES).toEqual(["1", "workspace", "health", "estimates"])
+    expect(DEMO_VALUES).toEqual(["1", "workspace", "health", "estimates", "grok"])
     expect(isDemo).toBe(true)
   })
 

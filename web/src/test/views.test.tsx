@@ -26,7 +26,7 @@ async function openDrawer(name: string) {
 }
 
 describe("Accounts", () => {
-  test("HTTP OAuth is offered only for Claude Code and Codex", async () => {
+  test("HTTP OAuth is offered for Claude Code and Codex, never for Antigravity", async () => {
     const user = userEvent.setup()
     render(<Accounts />)
     let drawer = await openDrawer("Claude Max #1")
@@ -51,6 +51,37 @@ describe("Accounts", () => {
     const call = calls.find((c) => c.method === "PATCH")!
     expect(call.body).toEqual({ http_oauth_enabled: true })
     expect(call.headers["X-Pill-Router-CSRF"]).toBe("1")
+  })
+
+  test("a Grok account asks before it connects straight to xAI, and not on the way back", async () => {
+    const user = userEvent.setup()
+    render(<Accounts />)
+    const drawer = await openDrawer("Grok #1")
+    const patches = () => calls.filter((c) => c.method === "PATCH")
+    const control = () => within(drawer).getByRole("switch", { name: "HTTP OAuth for Grok #1", hidden: true })
+    expect(control()).toHaveAttribute("data-agent-confirm")
+
+    await user.click(control())
+    let ask = await screen.findByRole("alertdialog", { name: "Connect Grok #1 straight to xAI?" })
+    // What it gives, that xAI hasn't allowed it, and what it could cost.
+    expect(ask).toHaveTextContent("Coding apps can then use their tools with this plan. xAI hasn't said this is allowed, and could limit or suspend the account.")
+    expect(within(ask).getByRole("button", { name: "Connect" })).toHaveAttribute("data-agent-confirm", "Connects Grok #1 straight to xAI")
+    await user.click(within(ask).getByRole("button", { name: "Cancel" }))
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
+    expect(patches()).toHaveLength(0)
+    expect(control()).not.toBeChecked()
+
+    await user.click(control())
+    ask = await screen.findByRole("alertdialog", { name: "Connect Grok #1 straight to xAI?" })
+    await user.click(within(ask).getByRole("button", { name: "Connect" }))
+    await waitFor(() => expect(control()).toBeChecked())
+    expect(patches().map((c) => c.body)).toEqual([{ http_oauth_enabled: true }])
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
+
+    await user.click(control())
+    await waitFor(() => expect(control()).not.toBeChecked())
+    expect(screen.queryByRole("alertdialog")).toBeNull()
+    expect(patches().map((c) => c.body)).toEqual([{ http_oauth_enabled: true }, { http_oauth_enabled: false }])
   })
 
   test("every provider opens as a collapsed Wall; List shows its flat rows", async () => {

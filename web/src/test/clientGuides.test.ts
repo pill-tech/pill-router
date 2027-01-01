@@ -127,6 +127,7 @@ describe("every client, every auth state", () => {
       expect(group(buildGuide(id, ctx()), "Models")!.note, id).toBe(TOOLS_NOTE)
     }
     expect(TOOLS_NOTE).toContainEqual({ to: "/accounts", text: "HTTP OAuth" })
+    expect(TOOLS_NOTE.at(-1)).toBe(" on a Claude Code, Codex or Grok account.")
   })
 
   test("Codex notes that its own tools need a Responses API tier or Codex HTTP OAuth", () => {

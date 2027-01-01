@@ -559,7 +559,7 @@ fn api_model_ids<'a>(cfg: &'a RouterConfig, m: &'a ModelRoute) -> Vec<&'a str> {
 /// reasoning page (its model list names none). `None` for any other Grok
 /// model: its efforts are unknown. Explicit, discovered and learned ladders
 /// always win.
-fn builtin_grok_efforts(model: &str) -> Option<(&'static [&'static str], &'static str)> {
+pub(crate) fn builtin_grok_efforts(model: &str) -> Option<(&'static [&'static str], &'static str)> {
     match pill_router_core::provider::grok_release(model)?.as_str() {
         // The beta takes no `xhigh`.
         "grok-5-beta" => Some((&["low", "medium", "high", "max"], "medium")),
@@ -924,6 +924,8 @@ struct RouteFacts {
     has_responses_api: bool,
     has_claude_http_oauth: bool,
     has_codex_http_oauth: bool,
+    /// A usable Grok account connected to xAI directly.
+    has_grok_http_oauth: bool,
     has_antigravity_grant: bool,
     /// Usable Antigravity accounts a grant for this route draws from (empty
     /// unless `has_antigravity_grant`).
@@ -955,6 +957,7 @@ fn route_facts(
         has_responses_api: dialects.contains(&ApiDialect::OpenaiResponses),
         has_claude_http_oauth: oauth(SubscriptionProvider::ClaudeCode),
         has_codex_http_oauth: oauth(SubscriptionProvider::Codex),
+        has_grok_http_oauth: oauth(SubscriptionProvider::Grok),
         has_antigravity_grant: !antigravity_accounts.is_empty(),
         antigravity_accounts,
     }
@@ -971,7 +974,12 @@ fn classify(
         return (false, Vec::new(), Vec::new());
     }
     let family = ModelFamily::classify(&m.model);
-    let http = f.has_api_tier || f.has_claude_http_oauth || f.has_codex_http_oauth;
+    // A Grok plan connected directly takes function tools from Chat and
+    // Responses clients. Codex and Muse Code send other tools too, unproven
+    // there, so neither is listed for it. A route with an API tier says what
+    // that tier can do.
+    let grok = f.has_grok_http_oauth && !f.has_api_tier;
+    let http = f.has_api_tier || f.has_claude_http_oauth || f.has_codex_http_oauth || grok;
     let anthropic = family == ModelFamily::Claude || f.has_claude_http_oauth || f.has_anthropic_api;
     let responses = family == ModelFamily::Openai || f.has_codex_http_oauth || f.has_responses_api;
     // Chat providers alone take Responses requests too, Muse Code's tools
@@ -989,7 +997,7 @@ fn classify(
         if anthropic {
             wires.push("anthropic");
         }
-        if responses || translated {
+        if responses || translated || grok {
             wires.push("openai_responses");
         }
         wires.push("openai_chat");

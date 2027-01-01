@@ -6,7 +6,7 @@ The image `ghcr.io/pill-tech/pill-router` (linux/amd64, linux/arm64) runs the ro
 
 | Works out of the box | Better native (or a custom image) |
 | --- | --- |
-| The API provider mesh: OpenAI-, Anthropic- and Gemini-compatible providers, failover, spend caps | ACP harness accounts (`claude-agent-acp`, `codex-acp`, Antigravity, Muse, Grok): the harness binaries are not in the image |
+| The API provider mesh: OpenAI-, Anthropic- and Gemini-compatible providers, failover, spend caps | ACP harness accounts (`claude-agent-acp`, `codex-acp`, Antigravity, Muse, Grok): the harness binaries are not in the image. That includes Grok accounts with HTTP OAuth on: only the Grok CLI can renew their sign-in, so without it they stop after a few hours |
 | Claude Code and Codex accounts through the HTTP OAuth executor and remote sign-in | Anything that needs your desktop: the OS keychain, a browser on the same machine, local CLIs |
 | The Web Portal, Admin API, hosted MCP (`/mcp`) and quota planner | |
 

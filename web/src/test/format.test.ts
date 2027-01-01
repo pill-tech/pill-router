@@ -81,12 +81,12 @@ describe("format", () => {
     expect(usd(1234.5)).toBe("$1,235")
   })
 
-  test("only Claude Code and Codex may use HTTP OAuth", () => {
+  test("only Claude Code, Codex and Grok may use HTTP OAuth", () => {
     expect(httpOauthAllowed("claude_code")).toBe(true)
     expect(httpOauthAllowed("codex")).toBe(true)
     expect(httpOauthAllowed("antigravity")).toBe(false)
     expect(httpOauthAllowed("muse")).toBe(false)
-    expect(httpOauthAllowed("grok")).toBe(false)
+    expect(httpOauthAllowed("grok")).toBe(true)
   })
 
   test("skip reasons", () => {

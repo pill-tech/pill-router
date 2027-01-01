@@ -27,6 +27,7 @@ import {
   clamp,
   compact,
   compareBuckets,
+  directProblem,
   healthReason,
   httpOauthAllowed,
   latency,
@@ -528,7 +529,7 @@ export function AccountDrawer({
               {a.last_error ? (
                 <div>
                   <dt>Last error</dt>
-                  <dd className="err-txt">{plainError(a.last_error, a.provider)}</dd>
+                  <dd className="err-txt">{directProblem(a)?.full ?? plainError(a.last_error, a.provider)}</dd>
                 </div>
               ) : null}
             </dl>
@@ -655,6 +656,21 @@ export function AccountDrawer({
                   label={`HTTP OAuth for ${name}`}
                   checked={a.http_oauth_enabled}
                   agentConfirm={`Switches ${name} between HTTP OAuth and the app connection`}
+                  confirmOn={
+                    a.provider === "grok"
+                      ? {
+                          title: `Connect ${name} straight to xAI?`,
+                          description: "Coding apps can then use their tools with this plan. xAI hasn't said this is allowed, and could limit or suspend the account.",
+                          confirmLabel: "Connect",
+                          agentNote: `Connects ${name} straight to xAI`,
+                          onConfirm: async () => {
+                            await patch(`/api/accounts/${encodeURIComponent(a.id)}`, { http_oauth_enabled: true })
+                            invalidate()
+                            notifyOk("HTTP OAuth on")
+                          },
+                        }
+                      : undefined
+                  }
                   onChange={(v) => toggle({ http_oauth_enabled: v }, v ? "HTTP OAuth on" : "Back to the app connection")}
                 >
                   <span>{a.http_oauth_enabled ? "HTTP OAuth" : "Through the app"}</span>

@@ -26,16 +26,29 @@ impl SubscriptionProvider {
         SubscriptionProvider::Grok,
     ];
 
-    /// Compliance invariant: only Claude Code and Codex may ever run through the
-    /// opt-in raw HTTP OAuth executors. Antigravity, Muse and Grok are strictly
-    /// ACP-only.
+    /// Compliance invariant: only Claude Code, Codex and Grok may ever run
+    /// through the opt-in raw HTTP OAuth executors. Antigravity and Muse are
+    /// strictly ACP-only.
+    ///
+    /// Says only that the account's switch may be on. Who renews its token is
+    /// [`Self::renews_over_http`].
     pub const fn supports_http_oauth(&self) -> bool {
         match self {
-            SubscriptionProvider::ClaudeCode | SubscriptionProvider::Codex => true,
-            SubscriptionProvider::Antigravity
-            | SubscriptionProvider::Muse
-            | SubscriptionProvider::Grok => false,
+            SubscriptionProvider::ClaudeCode
+            | SubscriptionProvider::Codex
+            | SubscriptionProvider::Grok => true,
+            SubscriptionProvider::Antigravity | SubscriptionProvider::Muse => false,
         }
+    }
+
+    /// Whether the router renews an account's token itself, by sending its
+    /// refresh token to the provider's token endpoint. Never Grok's, whatever
+    /// its switch says: its CLI is the only one that does.
+    pub const fn renews_over_http(&self) -> bool {
+        matches!(
+            self,
+            SubscriptionProvider::ClaudeCode | SubscriptionProvider::Codex
+        )
     }
 
     /// Whether an account signs in through the provider's own CLI, which
@@ -292,8 +305,16 @@ mod tests {
         assert!(SubscriptionProvider::Codex.supports_http_oauth());
         assert!(!SubscriptionProvider::Antigravity.supports_http_oauth());
         assert!(!SubscriptionProvider::Muse.supports_http_oauth());
-        assert!(!SubscriptionProvider::Grok.supports_http_oauth());
-        assert!(SubscriptionProvider::Grok.check_http_oauth(true).is_err());
+        assert!(SubscriptionProvider::Grok.supports_http_oauth());
+        assert!(SubscriptionProvider::Grok.check_http_oauth(true).is_ok());
+        // Its switch never lets the router spend its refresh token.
+        for p in SubscriptionProvider::ALL {
+            let renews = matches!(
+                p,
+                SubscriptionProvider::ClaudeCode | SubscriptionProvider::Codex
+            );
+            assert_eq!(p.renews_over_http(), renews, "{p}");
+        }
         assert!(
             SubscriptionProvider::Antigravity
                 .check_http_oauth(true)
