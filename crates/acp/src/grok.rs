@@ -30,7 +30,9 @@ use pill_router_core::{OAuthCredential, SecretString};
 use serde_json::{Value, json};
 use std::path::Path;
 
-use crate::protocol::{RpcError, codes, parse_harness_quota_reset, redact_url_queries};
+use crate::protocol::{
+    NO_LIMIT, RpcError, classify_limit_text, codes, parse_harness_quota_reset, redact_url_queries,
+};
 use crate::util::write_private_file;
 
 /// The CLI's state directory (`GROK_HOME`), relative to the account home.
@@ -397,28 +399,29 @@ fn details(e: &RpcError) -> Option<(String, Option<u16>)> {
     Some((redact_url_queries(text), status))
 }
 
-/// Whether a refusal with status 429 means the plan is used up rather than a
-/// short pause between requests.
-fn plan_spent(text: &str) -> bool {
+/// Whether a refusal means the plan is used up: not a short pause between
+/// requests (status 429), nor something the plan never had (403).
+fn plan_spent(text: &str, status: Option<u16>) -> bool {
     let t = text.to_ascii_lowercase().replace('_', " ");
-    [
-        "usage limit",
-        "usage pool",
-        "included usage",
-        "weekly limit",
-        "monthly limit",
-        "spending limit",
-        "hit your limit",
-        "reached your limit",
-        "out of usage",
-        "out of credits",
-        "credits",
-        "quota",
-        // The code of a used-up free allowance, whatever follows it.
-        "free-usage-exhausted",
-    ]
-    .iter()
-    .any(|p| t.contains(p))
+    // With a 403 these may as well say how to get what the plan lacks.
+    let alone = ["credits", "quota"];
+    status != Some(403) && alone.iter().any(|p| t.contains(p))
+        || [
+            "usage limit",
+            "usage pool",
+            "included usage",
+            "weekly limit",
+            "monthly limit",
+            "spending limit",
+            "hit your limit",
+            "reached your limit",
+            "out of usage",
+            "out of credits",
+            // The code of a used-up free allowance, whatever follows it.
+            "free-usage-exhausted",
+        ]
+        .iter()
+        .any(|p| t.contains(p))
 }
 
 /// What the CLI says of a usage request xAI refused for its token, from the
@@ -487,10 +490,62 @@ fn refuses_model(text: &str, status: Option<u16>) -> bool {
         .any(|p| t.contains(p))
 }
 
+/// What xAI says when it refuses what a prompt asks for, without its code:
+/// "permission-denied: I'm sorry, I can't help with that request." (403).
+/// An account that may not do something gets the same code and status, so
+/// only this sentence counts, and only with nothing beside it.
+fn refused_request(text: &str, status: Option<u16>) -> Option<&str> {
+    if status != Some(403) {
+        return None;
+    }
+    let said = text.strip_prefix("permission-denied:").unwrap_or(text);
+    let t = said.to_ascii_lowercase().replace('\u{2019}', "'");
+    let mut t = t.trim().trim_end_matches(['.', '!']);
+    for sorry in ["i'm sorry", "i am sorry", "sorry"] {
+        if let Some(rest) = t.strip_prefix(sorry) {
+            t = rest.trim_start_matches([',', '.', ' ']);
+            t = t.strip_prefix("but ").unwrap_or(t);
+            break;
+        }
+    }
+    let (_, what) = ["i can't ", "i cannot ", "i can not ", "i'm unable to "]
+        .iter()
+        .find_map(|no| Some((no, t.strip_prefix(no)?)))?;
+    let (_, what) = ["help with ", "assist with "]
+        .iter()
+        .find_map(|verb| Some((verb, what.strip_prefix(verb)?)))?;
+    [
+        "that",
+        "this",
+        "that request",
+        "this request",
+        "your request",
+    ]
+    .contains(&what)
+    .then(|| said.trim())
+}
+
+/// An error that is about neither the sign-in, a limit nor the model.
+fn other_error(code: i64, text: String, status: Option<u16>) -> RpcError {
+    if let Some(said) = refused_request(&text, status) {
+        return RpcError::new(codes::REQUEST_REFUSED, said);
+    }
+    // The router reads "quota" as a limit wherever it stands.
+    let only_the_word = status == Some(403)
+        && classify_limit_text(&text).is_some()
+        && classify_limit_text(&text.to_ascii_lowercase().replace("quota", "")).is_none();
+    let e = RpcError::new(code, text);
+    match only_the_word {
+        true => e.with_data(json!({NO_LIMIT: true})),
+        false => e,
+    }
+}
+
 /// An error of the CLI in the words and codes the rest of the router reads:
 /// a needed sign-in, a limit (spent plan or short pause), a model this
-/// account's plan does not have (`model`: the one asked for), or the CLI's own
-/// text. The router's own errors carry no `data` and stay as they are.
+/// account's plan does not have (`model`: the one asked for), a prompt xAI
+/// refuses ([`codes::REQUEST_REFUSED`]), or the CLI's own text. The router's
+/// own errors carry no `data` and stay as they are.
 pub fn plain_error(e: RpcError, model: Option<&str>) -> RpcError {
     let found = details(&e);
     if e.code == AUTH_REQUIRED {
@@ -498,17 +553,19 @@ pub fn plain_error(e: RpcError, model: Option<&str>) -> RpcError {
     }
     let limited = e.code == RATE_LIMITED;
     let Some((text, status)) = found else {
-        return if limited { limit(e.message) } else { e };
+        return if limited { limit(e.message, None) } else { e };
     };
     match status {
         Some(402) => limit_of(text, LockKind::Hard),
-        _ if limited || status == Some(429) => limit(text),
+        _ if limited || status == Some(429) => limit(text, status),
         Some(401) => RpcError::new(
             AUTH_REQUIRED,
             "unauthorized (401): Grok refused the sign-in",
         ),
         // It may name the model it keeps from answering.
-        Some(403) if plan_spent(&text) && !needs_plan_for_model(&text.to_ascii_lowercase()) => {
+        Some(403)
+            if plan_spent(&text, status) && !needs_plan_for_model(&text.to_ascii_lowercase()) =>
+        {
             limit_of(text, LockKind::Hard)
         }
         _ if refuses_model(&text, status) => {
@@ -519,12 +576,12 @@ pub fn plain_error(e: RpcError, model: Option<&str>) -> RpcError {
             )
         }
         _ if text.is_empty() => RpcError::new(e.code, e.message),
-        _ => RpcError::new(e.code, text),
+        _ => other_error(e.code, text, status),
     }
 }
 
-fn limit(text: String) -> RpcError {
-    let kind = if plan_spent(&text) {
+fn limit(text: String, status: Option<u16>) -> RpcError {
+    let kind = if plan_spent(&text, status) {
         LockKind::Hard
     } else {
         LockKind::Transient
@@ -1018,6 +1075,44 @@ mod tests {
             Some("grok-9"),
         );
         assert_eq!((e.code, e.message.as_str()), (-32602, "unknown model id"));
+    }
+
+    #[test]
+    fn only_a_refusal_and_nothing_else_is_about_the_prompt() {
+        let http = |status: u16, text: &str| {
+            let message = format!("API error (status {status} X): {text}");
+            let data = json!({"message": message, "http_status": status});
+            plain_error(cli(-32603, "Internal error", data), Some("grok-9"))
+        };
+        for (text, said) in [
+            (
+                "permission-denied: I'm sorry, I can't help with that request.",
+                "I'm sorry, I can't help with that request.",
+            ),
+            (
+                "permission-denied: I\u{2019}m sorry, but I cannot assist with this request",
+                "I\u{2019}m sorry, but I cannot assist with this request",
+            ),
+            ("I can't help with that.", "I can't help with that."),
+        ] {
+            let e = http(403, text);
+            assert_eq!((e.code, e.message.as_str()), (codes::REQUEST_REFUSED, said));
+            assert_eq!((e.lock_kind(), e.data), (None, None));
+            // Any other status is not this refusal.
+            assert_eq!(http(500, text).code, -32603);
+            assert_eq!(http(429, text).lock_kind(), Some(LockKind::Transient));
+        }
+        for text in [
+            "permission-denied",
+            "permission-denied: The caller does not have permission.",
+            "permission-denied: Your account is on hold. I can't help with that request.",
+            "permission-denied: I can't help with that request until you verify your account.",
+            "permission-denied: I can't help with that account.",
+        ] {
+            let e = http(403, text);
+            assert_eq!((e.code, e.message.as_str()), (-32603, text));
+            assert_eq!(e.data, None);
+        }
     }
 
     #[test]

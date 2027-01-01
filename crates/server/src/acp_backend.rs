@@ -14,9 +14,9 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use pill_router_acp::{ACCOUNT_GONE, AcpError, AcpRouter, PromptEvent, TurnUsage, TurnWishes};
-use pill_router_core::AccountConfig;
 use pill_router_core::modality::PromptCaps;
 use pill_router_core::routing::{HarnessRejection, LockKind};
+use pill_router_core::{AccountConfig, SubscriptionProvider};
 use pill_router_proxy::canonical::{Role, Usage, harness_model_unknown};
 use pill_router_proxy::dialect::media_wire::acp_block;
 use pill_router_proxy::dialect::{self, BuildError};
@@ -58,12 +58,27 @@ impl AcpBackend {
 /// into the bare URL as text. It is never refused: after a terse 429 on HTTP
 /// OAuth the proxy takes a refusal here for that 429 and locks the account.
 pub fn to_acp_prompt(req: &CanonicalRequest, caps: PromptCaps) -> Result<Vec<Value>, BuildError> {
+    prompt_blocks(req, system_text(req), caps)
+}
+
+/// The request's system text, unless it is blank.
+fn system_text(req: &CanonicalRequest) -> Option<&str> {
+    req.system.as_deref().filter(|s| !s.trim().is_empty())
+}
+
+/// [`to_acp_prompt`] with `system` as the system text in the prompt (`None`
+/// when the harness is given it another way).
+fn prompt_blocks(
+    req: &CanonicalRequest,
+    system: Option<&str>,
+    caps: PromptCaps,
+) -> Result<Vec<Value>, BuildError> {
     if let Some(m) = dialect::responses_only_refusal(req) {
         return Err(BuildError::Invalid(m.into()));
     }
     let mut blocks = Vec::new();
     let mut text = String::new();
-    if let Some(s) = req.system.as_deref().filter(|s| !s.trim().is_empty()) {
+    if let Some(s) = system {
         text.push_str("<system>\n");
         text.push_str(s);
         text.push_str("\n</system>\n\n");
@@ -380,6 +395,16 @@ where
                     message,
                     ..
                 } => vec![Err(ExecError::Auth(message))],
+                // About the prompt, like an upstream's content-policy
+                // refusal: the proxy answers it and tries no other target.
+                PromptEvent::Error {
+                    refused: true,
+                    message,
+                    ..
+                } => vec![Ok(StreamEvent::Error {
+                    kind: ErrorKind::Invalid,
+                    message,
+                })],
                 PromptEvent::Error {
                     lock_kind: Some(kind),
                     resets_at,
@@ -520,10 +545,17 @@ impl AcpBackend {
         // built from what that harness advertised (still a skip if it
         // cannot carry the part).
         let known = self.acp.pool().prompt_caps().get(&account.id);
-        let built = to_acp_prompt(req, known.unwrap_or_default());
+        // Grok takes a system text inside the prompt for an injection, and
+        // follows it as its session's rules.
+        let (system, rules) = match account.provider {
+            SubscriptionProvider::Grok => (None, system_text(req)),
+            _ => (system_text(req), None),
+        };
+        let built = prompt_blocks(req, system, known.unwrap_or_default());
         let wishes = TurnWishes {
             speed: ctx.speed,
             effort: req.reasoning_effort(),
+            rules: rules.map(str::to_string),
         };
         let (events, speed_used) = match built {
             Err(BuildError::MediaUnmapped { .. }) if known.is_none() => self
@@ -533,7 +565,7 @@ impl AcpBackend {
                     &ctx.model,
                     &ctx.requested_model,
                     wishes,
-                    |caps| to_acp_prompt(req, caps),
+                    |caps| prompt_blocks(req, system, caps),
                 )
                 .await
                 .map_err(acp_exec_error)?
@@ -1289,6 +1321,7 @@ mod tests {
                 lock_kind: None,
                 resets_at: None,
                 needs_signin: false,
+                refused: false,
             },
             PromptEvent::Error {
                 quota: true,
@@ -1296,6 +1329,7 @@ mod tests {
                 lock_kind: None,
                 resets_at: None,
                 needs_signin: false,
+                refused: false,
             },
             PromptEvent::Error {
                 quota: false,
@@ -1303,6 +1337,7 @@ mod tests {
                 lock_kind: Some(LockKind::Transient),
                 resets_at: None,
                 needs_signin: false,
+                refused: false,
             },
             PromptEvent::Error {
                 quota: false,
@@ -1310,6 +1345,15 @@ mod tests {
                 lock_kind: None,
                 resets_at: None,
                 needs_signin: true,
+                refused: false,
+            },
+            PromptEvent::Error {
+                quota: false,
+                message: "I can't help with that request.".into(),
+                lock_kind: None,
+                resets_at: None,
+                needs_signin: false,
+                refused: true,
             },
         ];
         let out: Vec<_> = map_prompt_events(futures::stream::iter(evs), UpdateMapper::images())
@@ -1325,6 +1369,10 @@ mod tests {
                 Err(ExecError::QuotaExhausted { reset_at: None }),
                 Err(ExecError::RateLimited { retry_at: None }),
                 Err(ExecError::Auth("account needs sign-in".into())),
+                Ok(StreamEvent::Error {
+                    kind: ErrorKind::Invalid,
+                    message: "I can't help with that request.".into()
+                }),
             ]
         );
     }
@@ -1337,6 +1385,7 @@ mod tests {
             lock_kind: None,
             resets_at: None,
             needs_signin: false,
+            refused: false,
         };
         let evs = vec![
             err("-32603: model `claude-wild-1` not found"),

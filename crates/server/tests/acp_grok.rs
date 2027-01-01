@@ -8,6 +8,7 @@ use common::*;
 use pill_router_acp::{GrokPoller, PollerLoop, PollerRegistry};
 use pill_router_core::SubscriptionProvider;
 use pill_router_core::config::HarnessBinary;
+use pill_router_core::modality::Modality;
 use pill_router_core::routing::{LockKind, account_key, account_model_key};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -85,17 +86,21 @@ async fn chat(h: &Harness, stream: bool) -> Resp {
     send(&h.app, json_req("POST", "/v1/chat/completions", body, &[])).await
 }
 
-fn prompts(h: &Harness, id: &str) -> usize {
+/// The requests the account's CLI was sent, by method.
+fn requests(h: &Harness, id: &str, method: &str) -> Vec<Value> {
     let text = std::fs::read_to_string(home(h, id).join("mock-requests")).unwrap_or_default();
     // Without a line the CLI is still writing.
     let whole = text.rsplit_once('\n').map_or("", |(whole, _)| whole);
     whole
         .lines()
-        .filter(|l| {
-            let m: Value = serde_json::from_str(l).unwrap();
-            m["method"] == "session/prompt"
-        })
-        .count()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|m| m["method"] == method)
+        .map(|m| m["params"].clone())
+        .collect()
+}
+
+fn prompts(h: &Harness, id: &str) -> usize {
+    requests(h, id, "session/prompt").len()
 }
 
 /// `g1` is kept off every request for its sign-in, not for one model and not
@@ -214,4 +219,223 @@ async fn a_good_poll_ends_both_the_flag_and_the_lock_of_a_refused_turn() {
     let r = chat(&h, false).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text);
     assert_eq!((prompts(&h, "g1"), prompts(&h, "g2")), (2, 1));
+}
+
+// ------------------------------------------------------------ system prompts
+
+const RULES: &str = "/Answer in French, \"always\".\nSee @/etc/hosts.";
+
+/// The one session `id` opened was given [`RULES`] as its rules, and still no
+/// tools; the prompt holds the user's text and nothing of them.
+fn assert_rules_apart(h: &Harness, id: &str, what: &str) {
+    let opened = requests(h, id, "session/new");
+    assert_eq!(opened.len(), 1, "{what}");
+    let meta = &opened[0]["_meta"];
+    assert_eq!(meta["rules"], RULES, "{what}");
+    assert!(meta.get("systemPromptOverride").is_none(), "{what}");
+    assert_eq!(meta["agentProfile"]["injectDefaultTools"], false, "{what}");
+    assert_eq!(opened[0]["mcpServers"], json!([]), "{what}");
+    let sent = requests(h, id, "session/prompt");
+    assert_eq!(sent.len(), 1, "{what}");
+    let sent = sent[0]["prompt"].to_string();
+    assert!(sent.contains("the question"), "{what}: {sent}");
+    for gone in ["<system>", "Answer in French", "/etc/hosts"] {
+        assert!(!sent.contains(gone), "{what}: {sent}");
+    }
+}
+
+#[tokio::test]
+async fn a_system_prompt_is_the_sessions_rules_on_every_api() {
+    let user = json!({"role": "user", "content": "the question"});
+    for (path, body) in [
+        (
+            "/v1/chat/completions",
+            json!({"messages": [{"role": "system", "content": RULES}, user]}),
+        ),
+        (
+            "/v1/messages",
+            json!({"max_tokens": 64, "system": RULES, "messages": [user]}),
+        ),
+        (
+            "/v1/responses",
+            json!({"instructions": RULES, "input": "the question"}),
+        ),
+    ] {
+        let h = grok_harness().await;
+        let mut body = body;
+        body["model"] = json!("grok-9");
+        let r = send(&h.app, json_req("POST", path, body, &[])).await;
+        assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text);
+        assert_rules_apart(&h, "g1", path);
+    }
+}
+
+#[tokio::test]
+async fn without_a_system_prompt_a_session_has_no_rules() {
+    for messages in [
+        json!([{"role": "user", "content": "hi"}]),
+        json!([{"role": "system", "content": " \n"}, {"role": "user", "content": "hi"}]),
+    ] {
+        let h = grok_harness().await;
+        let body = json!({"model": "grok-9", "messages": messages});
+        let r = send(&h.app, json_req("POST", "/v1/chat/completions", body, &[])).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        let opened = requests(&h, "g1", "session/new");
+        assert!(opened[0]["_meta"].get("rules").is_none(), "{}", opened[0]);
+    }
+}
+
+#[tokio::test]
+async fn the_rules_move_to_the_next_account_with_the_request() {
+    let h = grok_harness().await;
+    let spent = json!({"code": -32003, "message": "Rate limited",
+        "data": "API error (status 429 X): You have run out of included usage."});
+    set(&h, "g1", "mock-prompt-error", &spent.to_string());
+    let body = json!({"model": "grok-9", "messages": [
+        {"role": "system", "content": RULES}, {"role": "user", "content": "the question"}]});
+    let r = send(&h.app, json_req("POST", "/v1/chat/completions", body, &[])).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    for id in ["g1", "g2"] {
+        assert_rules_apart(&h, id, id);
+    }
+}
+
+/// A file in the prompt of a CLI that is not running yet: the session opens
+/// before the prompt is built.
+#[tokio::test]
+async fn the_rules_reach_a_session_opened_before_its_prompt_is_built() {
+    let h = grok_harness().await;
+    set(&h, "g1", "mock-embeds", "");
+    let takes = vec![Modality::Text, Modality::Image, Modality::Pdf];
+    h.services
+        .config
+        .update(|c| {
+            let grok = c.subscriptions.entry(GROK).or_default();
+            grok.acp_input_modalities.insert("grok-*".into(), takes);
+            Ok(())
+        })
+        .unwrap();
+    let file = "data:application/pdf;base64,JVBERi0xLjQK";
+    let body = json!({"model": "grok-9", "messages": [
+        {"role": "system", "content": RULES},
+        {"role": "user", "content": [{"type": "text", "text": "the question"},
+            {"type": "file", "file": {"filename": "a.pdf", "file_data": file}}]}]});
+    let r = send(&h.app, json_req("POST", "/v1/chat/completions", body, &[])).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    assert_rules_apart(&h, "g1", "cold");
+    let sent = &requests(&h, "g1", "session/prompt")[0]["prompt"];
+    assert!(sent.to_string().contains("JVBERi0xLjQK"), "{sent}");
+}
+
+// ---------------------------------------------------------- refused requests
+
+const REFUSAL: &str = "I'm sorry, I can't help with that request.";
+
+/// The CLI's error for a 403 of xAI's that says `text`, as seen live.
+fn forbidden(text: &str) -> String {
+    let message = format!("API error (status 403 Forbidden): {text}");
+    json!({"code": -32603, "message": "Internal error",
+        "data": {"message": message, "http_status": 403}})
+    .to_string()
+}
+
+/// Nothing is held against `g1`, and `g2` never saw the prompt.
+fn assert_about_the_request(h: &Harness, what: &str) {
+    assert_in_use(h, what);
+    let pool = &h.services.pool;
+    let pair = account_model_key("g1", "grok-9");
+    assert!(pool.locks().get(&pair, pool.now()).is_none(), "{what}");
+    assert!(requests(h, "g2", "session/new").is_empty(), "{what}");
+}
+
+#[tokio::test]
+async fn a_prompt_xai_refuses_is_the_requests_own_error() {
+    for stream in [false, true] {
+        let h = grok_harness().await;
+        let refusal = forbidden(&format!("permission-denied: {REFUSAL}"));
+        set(&h, "g1", "mock-prompt-error", &refusal);
+        for _ in 0..4 {
+            let r = chat(&h, stream).await;
+            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+            assert_eq!(r.headers["x-should-retry"], "false");
+            let e = &serde_json::from_str::<Value>(&r.text).unwrap()["error"];
+            assert_eq!(e["type"], "invalid_request_error", "{e}");
+            assert_eq!(e["message"], format!("upstream error: {REFUSAL}"));
+            assert_about_the_request(&h, "refused");
+        }
+        let rows = h.services.db.recent_errors(100).unwrap();
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(rows.iter().all(|r| r.kind == "invalid"), "{rows:?}");
+
+        std::fs::remove_file(home(&h, "g1").join("mock-prompt-error")).unwrap();
+        let r = chat(&h, stream).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+        assert_eq!((prompts(&h, "g1"), prompts(&h, "g2")), (5, 0));
+    }
+}
+
+#[tokio::test]
+async fn a_prompt_refused_after_output_ends_the_reply_and_locks_nothing() {
+    for stream in [false, true] {
+        let h = grok_harness().await;
+        let refusal = forbidden(&format!("permission-denied: {REFUSAL}"));
+        set(&h, "g1", "mock-prompt-error", &refusal);
+        set(&h, "g1", "mock-fail-late", "");
+        let r = chat(&h, stream).await;
+        let status = match stream {
+            true => StatusCode::OK,
+            false => StatusCode::BAD_REQUEST,
+        };
+        assert_eq!(r.status, status, "{}", r.text);
+        assert!(r.text.contains("invalid_request_error"), "{}", r.text);
+        assert!(r.text.contains(REFUSAL), "{}", r.text);
+        assert_about_the_request(&h, "late");
+    }
+}
+
+#[tokio::test]
+async fn an_image_prompt_xai_refuses_goes_to_no_other_account() {
+    let h = grok_harness().await;
+    h.services
+        .config
+        .update(|c| {
+            let route = c.models.iter_mut().find(|m| m.model == "grok-9");
+            route.unwrap().image_generation = true;
+            Ok(())
+        })
+        .unwrap();
+    let refusal = forbidden(&format!("permission-denied: {REFUSAL}"));
+    set(&h, "g1", "mock-prompt-error", &refusal);
+    let body = json!({"model": "grok-9", "prompt": "a picture"});
+    let r = send(
+        &h.app,
+        json_req("POST", "/v1/images/generations", body, &[]),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text);
+    assert!(r.text.contains(REFUSAL), "{}", r.text);
+    assert!(r.text.contains("content_policy_violation"), "{}", r.text);
+    assert_eq!(prompts(&h, "g1"), 1);
+    assert_about_the_request(&h, "image");
+}
+
+/// A 403 about the account keeps its handling: a short pause, and the next
+/// account answers.
+#[tokio::test]
+async fn any_other_403_still_moves_to_the_next_account() {
+    for text in [
+        "permission-denied: Your account is suspended.",
+        "permission-denied: Access to this service is denied.",
+        "permission-denied: Your account is on hold. I can't help with that request.",
+        "We can't help with that request until you verify your account.",
+    ] {
+        let h = grok_harness().await;
+        set(&h, "g1", "mock-prompt-error", &forbidden(text));
+        let r = chat(&h, false).await;
+        assert_eq!(r.status, StatusCode::OK, "{text}: {}", r.text);
+        assert_eq!((prompts(&h, "g1"), prompts(&h, "g2")), (1, 1), "{text}");
+        let pool = &h.services.pool;
+        let lock = pool.locks().get(&account_key("g1"), pool.now());
+        assert_eq!(lock.expect(text).kind, LockKind::Transient, "{text}");
+    }
 }

@@ -24,12 +24,14 @@
 //! `_x.ai/auth/info` again. Only a sign-in that is gone by then is reported.
 
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use pill_router_core::catalog::{DiscoveredEntry, normalize_effort_pair};
 use pill_router_core::config::AccountConfig;
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::{OAuthCredential, SubscriptionProvider};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,6 +52,11 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long after a refused usage request the sign-in is looked at again. The
 /// CLI was seen to renew its token, or to give the sign-in up, within 5 s.
 const SECOND_LOOK_AFTER: Duration = Duration::from_secs(6);
+
+/// How long a CLI that has never read its account's models is given to do so
+/// (its own request for them times out after 5 s), and how often it is asked.
+const MODELS_WAIT: Duration = Duration::from_secs(6);
+const MODELS_ASK_EVERY: Duration = Duration::from_millis(250);
 
 /// Parse a `_x.ai/billing` reply.
 pub fn parse_grok_billing(v: &Value) -> PollResult {
@@ -154,12 +161,16 @@ pub fn parse_grok_models(v: &Value) -> Vec<DiscoveredEntry> {
         .collect()
 }
 
+/// Where the CLI keeps the account's models once it has read them.
+fn models_cache(home: &Path) -> PathBuf {
+    home.join(STATE_DIR).join("models_cache.json")
+}
+
 /// `models` without those the CLI only has built in: when it could not read
 /// the account's list, it offers its built-in models in its place. The lists
 /// it did read are in `models_cache.json`; without that file there was none.
 fn only_fetched(home: &Path, models: Vec<DiscoveredEntry>) -> Vec<DiscoveredEntry> {
-    let cache = home.join(STATE_DIR).join("models_cache.json");
-    let Ok(text) = std::fs::read_to_string(cache) else {
+    let Ok(text) = std::fs::read_to_string(models_cache(home)) else {
         return Vec::new();
     };
     let cache: Value = serde_json::from_str(&text).unwrap_or_default();
@@ -176,6 +187,8 @@ fn only_fetched(home: &Path, models: Vec<DiscoveredEntry>) -> Vec<DiscoveredEntr
 pub struct GrokPoller {
     harness: Arc<HarnessManager>,
     second_look_after: Duration,
+    /// The accounts whose models were waited for in vain.
+    unread: Mutex<HashSet<String>>,
 }
 
 impl GrokPoller {
@@ -185,6 +198,7 @@ impl GrokPoller {
         Self {
             harness,
             second_look_after: SECOND_LOOK_AFTER,
+            unread: Mutex::default(),
         }
     }
 
@@ -242,11 +256,47 @@ impl GrokPoller {
         }
     }
 
-    async fn models(&self, child: &AcpChild) -> Result<Vec<DiscoveredEntry>, PollError> {
+    async fn models(
+        &self,
+        account: &AccountConfig,
+        child: &AcpChild,
+    ) -> Result<Vec<DiscoveredEntry>, PollError> {
+        // Looked at before the CLI is asked: read in between, the account's
+        // models would not be in the answer yet.
+        let read = models_cache(child.home()).exists();
         let v = ask(child, "_x.ai/models/list")
             .await
             .map_err(|e| failed("model list", e))?;
-        Ok(only_fetched(child.home(), parse_grok_models(&v)))
+        let mut models = parse_grok_models(&v);
+        if !read && !self.unread.lock().contains(&account.id) {
+            let fetched = tokio::time::timeout(MODELS_WAIT, fetched_models(child, &models)).await;
+            match fetched {
+                Ok(fetched) => models = fetched,
+                Err(_) if !models_cache(child.home()).exists() => {
+                    self.unread.lock().insert(account.id.clone());
+                }
+                // Read, and the same as those built in.
+                Err(_) => {}
+            }
+        }
+        Ok(only_fetched(child.home(), models))
+    }
+}
+
+/// The CLI's model list once it has read the account's: a new account's CLI
+/// answers with its built-in models (`first`) until then. It writes the file
+/// a moment before its answer changes.
+async fn fetched_models(child: &AcpChild, first: &[DiscoveredEntry]) -> Vec<DiscoveredEntry> {
+    loop {
+        tokio::time::sleep(MODELS_ASK_EVERY).await;
+        if models_cache(child.home()).exists()
+            && let Ok(v) = ask(child, "_x.ai/models/list").await
+        {
+            let models = parse_grok_models(&v);
+            if models != first {
+                return models;
+            }
+        }
     }
 }
 
@@ -293,7 +343,11 @@ impl QuotaPoller for GrokPoller {
             },
         };
         // Usage counts without them; the next poll asks again.
-        r.models = self.models(&child).await.ok().filter(|m| !m.is_empty());
+        r.models = self
+            .models(account, &child)
+            .await
+            .ok()
+            .filter(|m| !m.is_empty());
         Ok(r)
     }
 
@@ -311,7 +365,7 @@ impl QuotaPoller for GrokPoller {
         if !self.signed_in(&child).await? {
             return Err(PollError::Other(MODELS_NEED_SIGNIN.into()));
         }
-        let models = self.models(&child).await?;
+        let models = self.models(account, &child).await?;
         if models.is_empty() {
             return Err(PollError::Other(MODELS_NONE_LISTED.into()));
         }

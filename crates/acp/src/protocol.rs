@@ -47,6 +47,9 @@ pub mod codes {
     pub const VALIDATION_REQUIRED: i64 = -32005;
     /// The account's sign-in was refused: it serves again once signed in.
     pub const SIGNIN_REQUIRED: i64 = -32006;
+    /// The provider refused what the prompt asks for: every account would get
+    /// the same answer, and so would a retry.
+    pub const REQUEST_REFUSED: i64 = -32007;
 }
 
 /// The tokens one turn used, as the harness counted them: the `usage` of a
@@ -217,6 +220,9 @@ impl RpcError {
                 .and_then(|k| serde_json::from_value(k.clone()).ok());
             return Some(kind.unwrap_or(LockKind::Hard));
         }
+        if self.is_no_limit() {
+            return None;
+        }
         classify_limit_text(&self.message).or_else(|| {
             self.data
                 .as_ref()
@@ -233,11 +239,20 @@ impl RpcError {
         if self.code == codes::QUOTA_EXHAUSTED {
             return self.lock_kind();
         }
+        if self.is_no_limit() {
+            return None;
+        }
         classify_limit_text_masking(&self.message, ids).or_else(|| {
             self.data
                 .as_ref()
                 .and_then(|d| classify_limit_text_masking(&d.to_string(), ids))
         })
+    }
+
+    /// Whether the error is marked with [`NO_LIMIT`].
+    fn is_no_limit(&self) -> bool {
+        let data = self.data.as_ref();
+        data.and_then(|d| d.get(NO_LIMIT)) == Some(&Value::Bool(true))
     }
 
     /// Provider-reported reset time, if the error carries one.
@@ -257,6 +272,10 @@ impl fmt::Display for RpcError {
 }
 
 pub use pill_router_core::routing::LockKind;
+
+/// Key of an [`RpcError`]'s `data` that is `true` when its text is known not
+/// to report a limit, whatever words it holds.
+pub const NO_LIMIT: &str = "noLimit";
 
 /// Short-lived rate limiting (per-minute token / request caps, overload).
 const RATE_PHRASES: &[&str] = &[

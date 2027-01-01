@@ -470,8 +470,8 @@ async fn effort_is_set_from_what_the_session_offers() {
         (Some("max"), "high"),
     ] {
         let wishes = TurnWishes {
-            speed: None,
             effort: asked.map(str::to_string),
+            ..Default::default()
         };
         let (events, _) = e
             .router
@@ -605,8 +605,8 @@ async fn a_check_passes_whatever_becomes_of_its_effort() {
 
 async fn ask_at(e: &Env, model: &str, effort: Option<&str>) -> String {
     let wishes = TurnWishes {
-        speed: None,
         effort: effort.map(str::to_string),
+        ..Default::default()
     };
     let turn = e
         .router
@@ -676,6 +676,38 @@ async fn limits_and_missing_models_are_told_apart() {
         }
     }
     assert!(!needs_signin(&e, "g1"));
+}
+
+/// On a 403 the bare words say nothing of a spent plan: one names the model
+/// or a feature as often. On a 402 and a 429 they still do.
+#[tokio::test]
+async fn credits_and_quota_alone_rest_no_account_on_a_403() {
+    let e = grok_env();
+    let limit = async |status: u16, says: &str| {
+        set(&e, "g1", "mock-prompt-error", &cli_error(status, says));
+        match ask(&e, "g1", "hi").await.1 {
+            PromptEvent::Error {
+                lock_kind, message, ..
+            } => (lock_kind, message),
+            end => panic!("{end:?}"),
+        }
+    };
+    let model = "This model is not available on your plan. Buy credits to use it.";
+    let (kind, message) = limit(403, model).await;
+    assert_eq!(kind, None, "{message}");
+    assert_eq!(message, "unknown model grok-9: not available for your plan");
+    for says in ["Buy credits to use this feature.", "This needs a quota."] {
+        assert_eq!(limit(403, says).await, (None, says.to_string()));
+        assert_eq!(limit(429, says).await.0, Some(LockKind::Hard), "{says}");
+        assert_eq!(limit(402, says).await.0, Some(LockKind::Hard), "{says}");
+    }
+    for says in [
+        "You have run out of credits. Add more to keep access to this model",
+        "Your included usage of this model is not available until Monday",
+        "You are over your weekly limit, and your quota is used up",
+    ] {
+        assert_eq!(limit(403, says).await.0, Some(LockKind::Hard), "{says}");
+    }
 }
 
 /// The two ways the CLI says that xAI refused the sign-in.
@@ -1071,7 +1103,10 @@ async fn built_in_models_are_never_listed() {
     std::fs::remove_file(e.home(GROK, "g1").join("mock-models")).unwrap();
     let l = poll_loop(&e);
     assert!(l.list_account_models(&account(&e, "g1")).await.is_err());
+    // Waited for once: a later poll is as quick as ever.
+    let began = std::time::Instant::now();
     assert!(!l.account_health_check("g1").await.unwrap().needs_signin);
+    assert!(began.elapsed() < Duration::from_secs(3));
     let mut c = Client::new(e.router.clone());
     let _ = c
         .call(
@@ -1080,6 +1115,33 @@ async fn built_in_models_are_never_listed() {
         )
         .await;
     assert_eq!(e.pool.catalog().discovered_model_count(), 0);
+}
+
+/// The models a health check of `g1` leaves listed.
+async fn listed_after_a_poll(e: &Env, l: &PollerLoop) -> Vec<String> {
+    let h = l.account_health_check("g1").await.unwrap();
+    assert!(h.error.is_none() && !h.needs_signin, "{h:?}");
+    let mut ids: Vec<String> =
+        e.db.list_discovered_models()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.model_id)
+            .collect();
+    ids.sort();
+    ids
+}
+
+/// A new account's CLI answers before it has read the account's models: one
+/// poll lists them all the same, and none of those built in, not even one the
+/// account has too.
+#[tokio::test]
+async fn the_first_poll_of_a_new_account_lists_its_models() {
+    let e = grok_env();
+    set(&e, "g1", "mock-models-late", "1000");
+    let with_built_in = MODELS.replace("grok-9-mini", "grok-built-in");
+    set(&e, "g1", "mock-models", &with_built_in);
+    let listed = listed_after_a_poll(&e, &poll_loop(&e)).await;
+    assert_eq!(listed, ["grok-9", "grok-built-in"]);
 }
 
 #[tokio::test]
@@ -1235,6 +1297,30 @@ async fn a_device_sign_in_reads_the_code_from_stderr() {
     // The login ran in a home already set up for it.
     let settings = e.home(GROK, "grok-laptop").join(".grok/requirements.toml");
     assert!(settings.exists());
+}
+
+/// The portal's **Add account**: its own poll is the account's first, and
+/// what that lists is there once the sign-in is done.
+#[tokio::test]
+async fn a_sign_in_ends_with_the_accounts_models_listed() {
+    let e = grok_env();
+    let m = logins(&e);
+    let s = m.start_signin(GROK, "Laptop").await.unwrap();
+    set(&e, "grok-laptop", "mock-models", MODELS);
+    set(&e, "grok-laptop", "mock-models-late", "1000");
+    let r = complete(&m, &s.flow_id).await.unwrap();
+    assert_eq!(r.status, "active", "{r:?}");
+    let listed = e.db.list_discovered_models().unwrap();
+    let mut ids: Vec<&str> = listed.iter().map(|m| m.model_id.as_str()).collect();
+    ids.sort();
+    assert_eq!(ids, ["grok-9", "grok-9-mini"]);
+
+    // Signing in again leaves the list to the polls.
+    let other = MODELS.replace("grok-9-mini", "grok-10");
+    set(&e, "grok-laptop", "mock-models", &other);
+    let s = m.start(GROK, "", Some("grok-laptop")).await.unwrap();
+    complete(&m, &s.flow_id).await.unwrap();
+    assert_eq!(e.db.list_discovered_models().unwrap(), listed);
 }
 
 #[tokio::test]
