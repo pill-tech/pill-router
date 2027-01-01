@@ -112,10 +112,14 @@ fn builtin_rates(model: &str) -> (f64, f64) {
 /// prices. A Grok id of no known price takes the flagship's. `None` for
 /// other models.
 fn grok_rates(model: &str) -> Option<(f64, f64, f64)> {
-    Some(match grok_release(model)?.as_str() {
+    let release = grok_release(model)?;
+    Some(match release.as_str() {
         "grok-5-beta" => (2.0, 0.20, 6.0),
         "grok-4.5" => (2.0, 0.30, 6.0),
-        "grok-4.3" => (1.25, 0.20, 2.50),
+        // Every 4.20 variant (reasoning, non-reasoning, multi-agent, beta).
+        m if m == "grok-4.3" || m == "grok-4.20" || m.starts_with("grok-4.20-") => {
+            (1.25, 0.20, 2.50)
+        }
         // `grok-4.7` and `grok-4.6` too.
         _ => (2.0, 0.50, 6.0),
     })
@@ -366,9 +370,16 @@ mod tests {
             ("grok-4.5", 2.0, 0.30, 6.0),
             ("grok-4.3", 1.25, 0.20, 2.50),
             ("grok-4.3-0415", 1.25, 0.20, 2.50),
+            ("grok-4.20", 1.25, 0.20, 2.50),
+            ("grok-4.20-0309", 1.25, 0.20, 2.50),
+            ("grok-4.20-reasoning", 1.25, 0.20, 2.50),
+            ("x-ai/grok-4.20-0309-non-reasoning", 1.25, 0.20, 2.50),
+            ("grok-4.20-multi-agent", 1.25, 0.20, 2.50),
+            ("grok-4.20-multi-agent-beta-latest", 1.25, 0.20, 2.50),
             // Any other Grok id.
             ("grok-5", 2.0, 0.50, 6.0),
-            ("grok-4.20-multi-agent", 2.0, 0.50, 6.0),
+            ("grok-4.2", 2.0, 0.50, 6.0),
+            ("grok-4.200", 2.0, 0.50, 6.0),
         ] {
             let p = builtin_reference_pricing(m);
             assert_eq!(
