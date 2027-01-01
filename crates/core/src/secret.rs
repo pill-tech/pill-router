@@ -364,7 +364,9 @@ pub fn redact_data_urls(text: &str) -> String {
             .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`' | ')'))
             .map_or(text.len(), |e| held + e);
         // Not the end of another word, nor a field of an event stream.
-        let whole = !text[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+        let before = &text[..at];
+        let whole =
+            !before.ends_with(|c: char| c.is_alphanumeric() || c == '_') || ends_in_escape(before);
         out.push_str(&text[i..held]);
         if whole && end > held {
             out.push_str("[redacted]");
@@ -375,6 +377,21 @@ pub fn redact_data_urls(text: &str) -> String {
     }
     out.push_str(&text[i..]);
     out
+}
+
+/// Whether `text` ends in a JSON escape (`\n`, `\u000a`), as the raw text of a
+/// body that does not parse may, also one escaped again (`\\n`).
+fn ends_in_escape(text: &str) -> bool {
+    let short = text.strip_suffix(['n', 'r', 't', 'b', 'f']);
+    let (head, hex) = text.split_at_checked(text.len().wrapping_sub(4)).unzip();
+    let code = hex
+        .filter(|h: &&str| h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .and(head)
+        .and_then(|h: &str| h.strip_suffix('u'));
+    [short, code]
+        .into_iter()
+        .flatten()
+        .any(|before| before.ends_with('\\'))
 }
 
 /// `text` with the query string and fragment of every `http(s)://` link cut
@@ -494,6 +511,21 @@ mod tests {
             ("(data:,a) 'data:b'", "(data:[redacted]) 'data:[redacted]'"),
             ("cut data:image/png;base64,iVB", "cut data:[redacted]"),
             ("metadata:x and data: x", "metadata:x and data: x"),
+            ("no:\\ndata:image/png;base64,iVB", "no:\\ndata:[redacted]"),
+            ("no:\\\\\\rdata:,a", "no:\\\\\\rdata:[redacted]"),
+            (
+                "\\tdata:,a \\bdata:,b",
+                "\\tdata:[redacted] \\bdata:[redacted]",
+            ),
+            ("\\fdata:,a", "\\fdata:[redacted]"),
+            (
+                "no:\\u000Adata:,a \\\\u2028data:,b",
+                "no:\\u000Adata:[redacted] \\\\u2028data:[redacted]",
+            ),
+            // Letters that are no escape: another word.
+            ("ndata:x u000adata:x", "ndata:x u000adata:x"),
+            ("\\xdata:x \\nmetadata:x", "\\xdata:x \\nmetadata:x"),
+            ("\\u00adata:x é000adata:x", "\\u00adata:x é000adata:x"),
             ("no link é", "no link é"),
         ] {
             assert_eq!(redact_data_urls(text), want);

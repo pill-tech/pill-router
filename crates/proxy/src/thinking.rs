@@ -339,6 +339,11 @@ pub fn sanitize_signatures(
 ///   so its `thinking` (with `display` and `block_binding`) stays as sent.
 /// - OpenAI Responses `reasoning` items with foreign `encrypted_content` are
 ///   removed (see [`blob_family`] and [`unknown_blob_replayable`]).
+///
+/// `sealed`: whether a signature, `data` or `encrypted_content` was sealed for
+/// another account. Such a one is never kept nor put back, whatever its
+/// family: its thinking block counts as unsigned, and a block or item that is
+/// nothing without it goes.
 pub fn sanitize_passthrough_json(
     body: &mut Value,
     dialect: ApiDialect,
@@ -346,6 +351,7 @@ pub fn sanitize_passthrough_json(
     upstream_model: &str,
     ns: SignatureNamespace,
     store: &ThoughtSignatureStore,
+    sealed: impl Fn(&str) -> bool,
 ) -> usize {
     let native = dialect_family(dialect);
     let mut changed = 0;
@@ -370,6 +376,7 @@ pub fn sanitize_passthrough_json(
                         let current = b
                             .get("signature")
                             .and_then(Value::as_str)
+                            .filter(|s| !sealed(s))
                             .unwrap_or_default();
                         if let Some(f) = recorded_family(store, ns, current) {
                             return replayable(f, target);
@@ -380,7 +387,8 @@ pub fn sanitize_passthrough_json(
                                 return true;
                             }
                         }
-                        match stored_signature(store, ns, &text, target, upstream_model) {
+                        let stored = stored_signature(store, ns, &text, target, upstream_model);
+                        match stored.filter(|s| !sealed(s)) {
                             Some(sig) => {
                                 b["signature"] = Value::String(sig);
                                 edits += 1;
@@ -391,6 +399,9 @@ pub fn sanitize_passthrough_json(
                     }
                     Some("redacted_thinking") => {
                         let data = b.get("data").and_then(Value::as_str).unwrap_or_default();
+                        if sealed(data) {
+                            return false;
+                        }
                         match recorded_family(store, ns, data) {
                             Some(f) => replayable(f, target),
                             None => target == ModelFamily::Claude,
@@ -429,6 +440,9 @@ pub fn sanitize_passthrough_json(
                 else {
                     return true;
                 };
+                if sealed(sig) {
+                    return false;
+                }
                 let text: String = it
                     .get("summary")
                     .and_then(Value::as_array)
@@ -451,22 +465,9 @@ pub fn sanitize_passthrough_json(
     changed
 }
 
-/// Drop the reasoning items of a Responses `body` whose encrypted content
-/// `sealed` names, whole. How many went.
-pub fn drop_sealed_items(body: &mut Value, sealed: impl Fn(&str) -> bool) -> usize {
-    let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) else {
-        return 0;
-    };
-    let before = items.len();
-    items.retain(|item| {
-        let blob = item.get("encrypted_content").and_then(Value::as_str);
-        item.get("type").and_then(Value::as_str) != Some("reasoning") || !blob.is_some_and(&sealed)
-    });
-    before - items.len()
-}
-
-/// [`drop_sealed_items`] for a request in neutral form: the thinking stays
-/// unsigned, as another family's does. How many signatures went.
+/// Drop the signatures `sealed` names (see [`sanitize_passthrough_json`]) from
+/// a request in neutral form: the thinking stays unsigned, as another family's
+/// does. How many went.
 pub fn drop_sealed_signatures(req: &mut CanonicalRequest, sealed: impl Fn(&str) -> bool) -> usize {
     let mut dropped = 0;
     for part in req.messages.iter_mut().flat_map(|m| &mut m.content) {
@@ -1072,6 +1073,7 @@ mod tests {
             "claude-sonnet-4-5",
             ns,
             &store,
+            |_| false,
         );
         let blocks = body["messages"][0]["content"].as_array().unwrap();
         let kinds: Vec<_> = blocks
@@ -1111,6 +1113,7 @@ mod tests {
             "claude-sonnet-4-5",
             ns,
             &store,
+            |_| false,
         );
         assert_eq!(body["messages"][0]["content"].as_array().unwrap().len(), 1);
     }
@@ -1134,6 +1137,7 @@ mod tests {
             "claude-sonnet-4-5",
             ns,
             &store,
+            |_| false,
         );
         assert_eq!(n, 1);
         assert_eq!(body["input"].as_array().unwrap().len(), 2);
@@ -1200,6 +1204,7 @@ mod tests {
                 "claude-sonnet-4-5",
                 ns,
                 &store,
+                |_| false,
             );
             assert_eq!(n, 1);
             let blocks = body["messages"][0]["content"].as_array().unwrap();
@@ -1218,6 +1223,7 @@ mod tests {
                 "claude-sonnet-4-5",
                 ns,
                 &store,
+                |_| false,
             );
             assert_eq!(n, 1);
             assert_eq!(body["input"].as_array().unwrap().len(), 1);
@@ -1375,6 +1381,7 @@ mod tests {
             "claude-sonnet-4-5",
             ns,
             &store,
+            |_| false,
         );
         assert!(body.get("thinking").is_none(), "{body}");
         assert_eq!(body["messages"][1]["content"][0]["type"], "tool_use");
@@ -1388,6 +1395,7 @@ mod tests {
             "claude-sonnet-4-5",
             ns,
             &store,
+            |_| false,
         );
         assert_eq!(body["thinking"]["type"], "enabled");
         assert_eq!(body["messages"][1]["content"][0]["type"], "thinking");
@@ -1443,6 +1451,7 @@ mod tests {
                 model,
                 ns,
                 &store,
+                |_| false,
             );
             assert_eq!(n, 0, "{model}");
             assert_eq!(body, before, "{model}");
@@ -1527,6 +1536,7 @@ mod tests {
                 model,
                 ns,
                 &store,
+                |_| false,
             );
             assert_eq!(block_types(&body), ["tool_use"], "{model}");
             assert_eq!(
@@ -1544,6 +1554,7 @@ mod tests {
             "claude-opus-4-6",
             ns,
             &store,
+            |_| false,
         );
         assert!(body.get("thinking").is_none(), "{body}");
         assert_eq!(body["output_config"]["effort"], "high");

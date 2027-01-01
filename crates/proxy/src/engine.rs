@@ -1489,18 +1489,18 @@ pub(crate) struct ReplyErrors {
     /// is read as a limit ([`remask_errors`]).
     mask: Vec<String>,
     /// The reply of a Grok account asked directly: xAI's own rules decide
-    /// ([`grok_direct::settle_error`]), and these access tokens, the ones the
-    /// attempt was sent with, are taken out of its words.
-    grok: Option<Vec<SecretString>>,
+    /// ([`grok_direct::settle_error`]), by what the attempt was sent with.
+    grok: Option<grok_direct::Asked>,
 }
 
 impl ReplyErrors {
     fn settle(&self, events: Vec<StreamEvent>) -> Vec<StreamEvent> {
         let mut events = remask_errors(events, &self.mask);
-        if let Some(tokens) = &self.grok {
+        if let Some(asked) = &self.grok {
             for ev in &mut events {
                 if let StreamEvent::Error { kind, message } = ev {
-                    (*kind, *message) = grok_direct::settle_error(*kind, message, tokens);
+                    (*kind, *message) =
+                        grok_direct::settle_error(*kind, message, &self.mask, asked);
                 }
             }
         }
@@ -2058,7 +2058,14 @@ impl Tracker {
             StreamEvent::SignatureDelta { signature } => {
                 if let Some(id) = &self.grok_account {
                     let now = self.state.router.now();
-                    self.state.reasoning_issuer.record(signature, id, now);
+                    let issued = &self.state.reasoning_issuer;
+                    issued.record(signature, id, now);
+                    // Removed meanwhile: nobody's, as what it issued before.
+                    // Looked at only now, so a removal either shows here or
+                    // has its own sweep still to come.
+                    if self.state.config.current().account(id).is_none() {
+                        issued.disown(id);
+                    }
                 }
             }
             _ => {}
@@ -3866,6 +3873,23 @@ fn attempt_fail_reason(kind: ErrorKind, status: Option<StatusCode>) -> RouteSwit
     }
 }
 
+/// The error a drained (never sent) reply ended on, if it did: its kind, the
+/// error-event code and the message.
+fn drained_error(d: &Drained) -> Option<(ErrorKind, &'static str, String)> {
+    match d {
+        Drained::Truncated => Some((
+            ErrorKind::Transient,
+            "truncated_stream",
+            TRUNCATED_STREAM_MSG.to_string(),
+        )),
+        Drained::Done { assembled, .. } => assembled
+            .error
+            .as_ref()
+            .map(|(kind, msg)| (*kind, "mid_stream_error", msg.clone())),
+        Drained::TooLarge(_) => None,
+    }
+}
+
 /// Whether a drained (never sent) reply's failure is the target's, so the
 /// request may fail over: a stream cut short, or an in-stream error a retry
 /// elsewhere can get past. Returns the kind, the error-event code and the
@@ -3874,27 +3898,14 @@ fn attempt_fail_reason(kind: ErrorKind, status: Option<StatusCode>) -> RouteSwit
 /// and a reply too large to buffer would be on any target: those are
 /// answered, never failed over.
 fn drained_failover(d: &Drained) -> Option<(ErrorKind, &'static str, String)> {
-    match d {
-        Drained::Truncated => Some((
-            ErrorKind::Transient,
-            "truncated_stream",
-            TRUNCATED_STREAM_MSG.to_string(),
-        )),
-        Drained::Done { assembled, .. } => match &assembled.error {
-            Some((
-                kind @ (ErrorKind::QuotaExhausted
-                | ErrorKind::Transient
-                | ErrorKind::Auth
-                | ErrorKind::CreditReservation
-                | ErrorKind::CreditExhausted),
-                msg,
-            )) => Some((*kind, "mid_stream_error", msg.clone())),
-            Some((ErrorKind::Invalid | ErrorKind::Other | ErrorKind::CallerStalled, _)) | None => {
-                None
-            }
-        },
-        Drained::TooLarge(_) => None,
-    }
+    drained_error(d).filter(|(kind, ..)| match kind {
+        ErrorKind::QuotaExhausted
+        | ErrorKind::Transient
+        | ErrorKind::Auth
+        | ErrorKind::CreditReservation
+        | ErrorKind::CreditExhausted => true,
+        ErrorKind::Invalid | ErrorKind::Other | ErrorKind::CallerStalled => false,
+    })
 }
 
 /// The first typed error a harness stream yielded (lock kind, reset time),
@@ -4015,7 +4026,28 @@ impl Settle {
             self.account_provider == Some(SubscriptionProvider::Grok) && !self.harness;
         if let Some(id) = &self.account_id
             && direct_grok
-            && grok_direct::refuses_model(kind, msg)
+            && grok_direct::cut_off(&self.state, id).is_some()
+        {
+            // No longer asked this way: logged, and held against nobody.
+            record_error(
+                &self.state,
+                self.caller,
+                ErrorProvenance::Upstream,
+                &self.model,
+                Some(&self.target_key),
+                None,
+                code,
+                msg,
+            );
+            if let Some(s) = &self.session {
+                let router = &self.state.router;
+                router.unbind_if_target(&self.model, s, &self.target_key);
+            }
+            return;
+        }
+        if let Some(id) = &self.account_id
+            && direct_grok
+            && grok_direct::refuses_model(kind, msg, &self.upstream_model)
         {
             // The plan lacks this model: the account serves its others.
             grok_direct::keep_model_off(
@@ -4845,8 +4877,7 @@ impl<'a> Engine<'a> {
     /// `extras`: what the provider takes besides
     /// ([`dialect::build_request_with`]).
     /// `issuer`: the directly connected Grok account the body is for. What
-    /// another such account sealed goes to no one else
-    /// ([`thinking::drop_sealed_items`]).
+    /// another such account sealed goes to no one else.
     ///
     /// Also returns whether the router chose the body's `max_tokens` (a
     /// translation whose client set no cap); a client's own cap is never
@@ -4873,9 +4904,10 @@ impl<'a> Engine<'a> {
         self.thinking_recovered = false;
         let state = self.state;
         let now = state.router.now();
+        let any_sealed = !state.reasoning_issuer.is_empty();
         let sealed_by_another = |sealed: &str| {
-            let by = state.reasoning_issuer.issuer(sealed, now);
-            by.is_some_and(|by| Some(by.as_str()) != issuer)
+            let by = any_sealed.then(|| state.reasoning_issuer.issuer(sealed, now));
+            by.flatten().is_some_and(|by| Some(by.as_str()) != issuer)
         };
         if passthrough {
             let mut b = self.ctx.body.clone();
@@ -4896,12 +4928,9 @@ impl<'a> Engine<'a> {
                 upstream_model,
                 self.ctx.ns(),
                 &self.state.signatures,
+                sealed_by_another,
             ) > 0
                 || normalized;
-            if dialect == ApiDialect::OpenaiResponses && !state.reasoning_issuer.is_empty() {
-                let dropped = thinking::drop_sealed_items(&mut b, sealed_by_another);
-                self.sanitizer_modified |= dropped > 0;
-            }
             if dialect == ApiDialect::OpenaiChat && self.ctx.client_stream {
                 self.strip_usage_chunk = ensure_stream_usage(&mut b);
             }
@@ -4925,7 +4954,7 @@ impl<'a> Engine<'a> {
             &self.state.signatures,
         ) > 0;
         // After the signatures are looked up, which may bring one back.
-        if !state.reasoning_issuer.is_empty() {
+        if any_sealed {
             let dropped = thinking::drop_sealed_signatures(&mut c, sealed_by_another);
             self.sanitizer_modified |= dropped > 0;
         }
@@ -5727,6 +5756,20 @@ impl<'a> Engine<'a> {
                 )
                 .await;
                 tracker.ended = true;
+                // A Grok account no longer asked directly is blamed for no
+                // error, and none of them is the answer.
+                let cut_off = drained_error(&drained)
+                    .filter(|_| t.is_direct_grok())
+                    .and_then(|e| Some((e, grok_direct::cut_off(&state, &t.account?.id)?)));
+                if let Some(((kind, code, msg), why)) = cut_off
+                    && !self.shut_down()
+                {
+                    settle.penalize(kind, code, &msg);
+                    self.request_guard = tracker._request.take();
+                    tracker.failed_over = true;
+                    drop(tracker);
+                    return Outcome::Next(why.into());
+                }
                 // Nothing reached the client yet: a retryable failure moves
                 // the request on to the next target instead of answering it.
                 if let Some((kind, code, msg)) = drained_failover(&drained) {
@@ -5740,7 +5783,8 @@ impl<'a> Engine<'a> {
                         drop(tracker);
                         return Outcome::Client(shutdown_cut_response(client));
                     }
-                    let lacks_model = t.is_direct_grok() && grok_direct::refuses_model(kind, &msg);
+                    let lacks_model = t.is_direct_grok()
+                        && grok_direct::refuses_model(kind, &msg, &t.upstream_model);
                     // As for the same refusal before commit: no failure of
                     // the account's.
                     if !lacks_model {
@@ -5940,7 +5984,10 @@ impl<'a> Engine<'a> {
                         self.plan.model.clone(),
                         t.upstream_model.clone(),
                     ],
-                    grok: t.is_direct_grok().then(|| grok_tokens.to_vec()),
+                    grok: t.is_direct_grok().then(|| grok_direct::Asked {
+                        tokens: grok_tokens.to_vec(),
+                        model: t.upstream_model.clone(),
+                    }),
                 };
                 let (mut source, sniffed) = self
                     .http_source(resp, dialect, timeouts, deadline, errors)

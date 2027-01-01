@@ -57,6 +57,9 @@ impl Seen {
 type Answer = (u16, Vec<(&'static str, String)>, String);
 type Answers = Arc<Mutex<Box<dyn Fn(&Seen) -> Answer + Send>>>;
 
+/// The status of an answer that never comes: the connection closes instead.
+const HANG_UP: u16 = 0;
+
 struct Direct {
     h: Harness,
     seen: Arc<Mutex<Vec<Seen>>>,
@@ -147,6 +150,7 @@ async fn direct(on: bool) -> Direct {
                 seen.lock().push(one.clone());
                 let _open = gate.read().await;
                 let (status, headers, text) = (*answers.lock())(&one);
+                assert_ne!(status, HANG_UP, "hanging up");
                 let mut r = axum::http::Response::builder().status(status);
                 for (k, v) in headers {
                     r = r.header(k, v);
@@ -1298,19 +1302,93 @@ async fn a_model_refused_inside_a_reply_is_told_from_one_that_is_busy() {
     assert!(d.lock(&account_model_key("g1", "grok-9")).is_some());
 }
 
+/// A code with hyphens reads as the one with underscores, this very model
+/// missing as it does in an HTTP 400, and a word is no used-up plan.
+#[tokio::test]
+async fn codes_and_words_inside_a_reply_read_as_outside_of_one() {
+    enum Then {
+        Paused,
+        NoModel,
+        Answered,
+    }
+    use Then::*;
+    for (kind, words, then) in [
+        (
+            "resource-exhausted",
+            "The model is at its limit, retry shortly",
+            Paused,
+        ),
+        ("unauthenticated", "token expired", Paused),
+        (
+            "server_error",
+            "could not read the quota service, try again",
+            Paused,
+        ),
+        (
+            "invalid-argument",
+            "The model grok-9 does not exist",
+            NoModel,
+        ),
+        (
+            "invalid-argument",
+            "The model grok-9-fast does not exist",
+            Answered,
+        ),
+    ] {
+        for late in [false, true] {
+            let what = format!("{late} {kind}: {words}");
+            let d = direct(true).await;
+            d.answer_g1(breaks(code(kind, words), late));
+            let r = d.chat().await;
+            if matches!(then, Answered) {
+                assert_eq!(r.status, StatusCode::BAD_REQUEST, "{what}: {}", r.text);
+                assert_eq!(d.asked(), ["g1"], "{what}");
+                d.assert_untouched(&what);
+                continue;
+            }
+            assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.text);
+            assert_eq!(d.asked(), ["g1", "g2"], "{what}");
+            if matches!(then, Paused) {
+                d.assert_paused(&what);
+            } else {
+                assert_eq!(d.lock(&account_key("g1")), None, "{what}");
+                let pair = d.lock(&account_model_key("g1", "grok-9")).expect(&what);
+                assert_eq!(pair.kind, LockKind::Hard, "{what}");
+            }
+            d.assert_safe();
+        }
+    }
+    // Streamed, after some output: the same lock.
+    let d = direct(true).await;
+    let words = "The model grok-9 does not exist";
+    d.answer_g1(breaks(code("invalid-argument", words), true));
+    let streaming = ask(json!({"stream": true}));
+    d.post("/v1/chat/completions", streaming, &[]).await;
+    assert_eq!(d.lock(&account_key("g1")), None);
+    assert!(d.lock(&account_model_key("g1", "grok-9")).is_some());
+}
+
 // --------------------------------------- a switch flipped during a request
 
-/// Ask with the endpoint holding its answer, a 401, until `change` is done.
+/// Ask, in a session, with the endpoint holding `g1`'s answer `a` until
+/// `change` is done.
 async fn changed_while_held<F: Future<Output = ()>>(
     d: &Direct,
+    a: Answer,
+    stream: bool,
     change: impl FnOnce() -> F,
 ) -> Resp {
     d.set("g1", "mock-bearer", "keep");
-    d.answer_g1(refused(401, json!({"error": "bad token"})));
+    d.answer_g1(a);
     let held = d.gate.clone().write_owned().await;
-    let (app, body) = (d.h.app.clone(), ask(json!({})));
+    let (app, body) = (d.h.app.clone(), ask(json!({"stream": stream})));
     let asked = tokio::spawn(async move {
-        send(&app, json_req("POST", "/v1/chat/completions", body, &[])).await
+        let session = [("x-session-id", "s1")];
+        send(
+            &app,
+            json_req("POST", "/v1/chat/completions", body, &session),
+        )
+        .await
     });
     wait_for("the request", || d.seen().len() == 1).await;
     change().await;
@@ -1332,22 +1410,85 @@ fn switch_off(d: &Direct, ids: &[&str]) {
     d.h.services.config.update(off).unwrap();
 }
 
+/// Everything that can go wrong with a request, by name: as an HTTP status, as
+/// a lost connection, and inside a reply before and after some output. Each
+/// would lock `g1`, keep a model off it or be the client's `400`.
+fn failures() -> Vec<(String, Answer)> {
+    const LIMIT: &str = "You have hit your limit. Resets in 2 days.";
+    const LACKS: &str = "The model grok-9 does not exist";
+    const SORRY: &str = "I'm sorry, I can't help with that request.";
+    let mut all = vec![("lost connection".to_string(), (HANG_UP, vec![], "".into()))];
+    for (status, code, words) in [
+        (401, "unauthenticated", "bad token"),
+        (429, "usage_limit", LIMIT),
+        (404, "not-found", LACKS),
+        (400, "invalid-argument", "Argument not supported: stop"),
+        (403, "permission-denied", SORRY),
+        (403, "permission-denied", "unauthorized region"),
+        (426, "x", "Upgrade required"),
+        (500, "x", "broken"),
+    ] {
+        let a = refused(status, json!({"code": code, "error": words}));
+        all.push((format!("{status} {words}"), a));
+    }
+    for late in [false, true] {
+        for (kind, words) in [
+            ("unknown", LIMIT),
+            ("invalid-argument", LACKS),
+            ("invalid-argument", "Argument not supported: stop"),
+            ("permission-denied", SORRY),
+            ("server_error", "busy"),
+        ] {
+            let what = format!("{}{kind} {words}", if late { LATE } else { "early " });
+            all.push((what, breaks(code(kind, words), late)));
+        }
+    }
+    let (status, headers, text) = breaks(json!({}), true);
+    let cut = text.split("event: response.failed").next().unwrap();
+    all.push((format!("{LATE}end"), (status, headers, cut.to_string())));
+    all
+}
+
+/// In the name of a failure after some output.
+const LATE: &str = "late ";
+
+/// `g1` was cut off from the request that failed by `what`: nothing is held
+/// against it, and the request went on to `g2` unless its client had output.
+fn assert_cut_off(d: &Direct, r: &Resp, what: &str, stream: bool) {
+    let moved = !(stream && what.starts_with(LATE));
+    assert_eq!(r.status, StatusCode::OK, "{what}: {}", r.text);
+    assert_eq!(r.text.contains("pong"), moved, "{what}: {}", r.text);
+    let want: &[&str] = if moved { &["g1", "g2"] } else { &["g1"] };
+    assert_eq!(d.asked(), want, "{what}");
+    d.assert_untouched(what);
+    let pool = &d.h.services.pool;
+    let locks = pool.locks().snapshot_prefix("acct:", pool.now());
+    assert!(locks.is_empty(), "{what}: {locks:?}");
+    assert!(!pool.cli_versions().too_old("g1"), "{what}");
+    assert_eq!(pool.affinity().is_empty(), !moved, "{what}");
+    assert_eq!(d.cli("g1", "_x.ai/auth/getBearerToken"), 0, "{what}");
+}
+
 #[tokio::test]
 async fn a_switch_turned_off_during_a_request_blames_nobody() {
     // The next account still serves.
-    let d = direct(true).await;
-    let r = changed_while_held(&d, || async { switch_off(&d, &["g1"]) }).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    assert_eq!(d.asked(), ["g1", "g2"]);
-    d.assert_untouched("switched off");
-    assert_eq!(d.cli("g1", "_x.ai/auth/getBearerToken"), 0);
-    let row = d.h.services.db.get_account("g1").unwrap().unwrap();
-    assert_eq!((row.status.as_str(), row.last_error), ("active", None));
-    d.assert_safe();
+    for (what, a) in failures() {
+        for stream in [false, true] {
+            let d = direct(true).await;
+            let off = || async { switch_off(&d, &["g1"]) };
+            let r = changed_while_held(&d, a.clone(), stream, off).await;
+            assert_cut_off(&d, &r, &what, stream);
+            let row = d.h.services.db.get_account("g1").unwrap().unwrap();
+            assert_eq!((row.status.as_str(), row.last_error), ("active", None));
+            d.assert_safe();
+        }
+    }
 
     // Its switch is off too by then: its token is not sent either.
     let d = direct(true).await;
-    let r = changed_while_held(&d, || async { switch_off(&d, &["g1", "g2"]) }).await;
+    let bad = refused(401, json!({"error": "bad token"}));
+    let off = || async { switch_off(&d, &["g1", "g2"]) };
+    let r = changed_while_held(&d, bad, false, off).await;
     assert!(!r.status.is_success(), "{}", r.text);
     assert_eq!(d.asked(), ["g1"]);
     for id in ["g1", "g2"] {
@@ -1391,20 +1532,45 @@ async fn a_switch_turned_off_during_a_renewal_sends_nothing_more() {
 
 #[tokio::test]
 async fn an_account_removed_during_a_request_is_gone() {
-    let d = direct(true).await;
-    let remove = || async {
-        let gone = json!({"account_id": "g1"});
-        d.h.services.control.account_remove(gone).await.unwrap();
-    };
-    let r = changed_while_held(&d, remove).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
-    assert_eq!(d.asked(), ["g1", "g2"]);
-    d.assert_untouched("removed");
-    assert!(!d.home("g1").exists());
-    let s = &d.h.services;
-    assert!(s.db.get_account("g1").unwrap().is_none());
-    let kept = s.db.account_credential_secret(&s.vault, "g1").unwrap();
-    assert!(kept.is_none());
+    for (what, a) in failures() {
+        for stream in [false, true] {
+            let d = direct(true).await;
+            let r = changed_while_held(&d, a.clone(), stream, || removed(&d)).await;
+            assert_cut_off(&d, &r, &what, stream);
+            assert!(!d.home("g1").exists(), "{what}");
+            let s = &d.h.services;
+            assert!(s.db.get_account("g1").unwrap().is_none(), "{what}");
+            let kept = s.db.account_credential_secret(&s.vault, "g1").unwrap();
+            assert!(kept.is_none(), "{what}");
+        }
+    }
+}
+
+async fn removed(d: &Direct) {
+    let gone = json!({"account_id": "g1"});
+    d.h.services.control.account_remove(gone).await.unwrap();
+}
+
+/// What an account seals after it was removed is known as sealed, so it goes
+/// to no one, and is not a later account's of the same id.
+#[tokio::test]
+async fn reasoning_sealed_after_a_removal_is_nobodys() {
+    for (gone, issuer) in [(false, "g1"), (true, "")] {
+        let d = direct(true).await;
+        let sealed = json!({"type": "reasoning", "id": "rs", "summary": [],
+            "encrypted_content": "sealed-late"});
+        let a = streamed(&[sealed, says("still served")]);
+        let change = || async {
+            if gone {
+                removed(&d).await;
+            }
+        };
+        let r = changed_while_held(&d, a, true, change).await;
+        assert!(r.text.contains("still served"), "{}", r.text);
+        let s = &d.h.services;
+        let by = s.proxy.reasoning_issuer.issuer("sealed-late", s.pool.now());
+        assert_eq!(by.as_deref(), Some(issuer));
+    }
 }
 
 /// An account under the id of a removed one starts clean.
@@ -1663,6 +1829,19 @@ async fn an_image_that_is_refused_is_the_clients_error() {
         assert_eq!(d.asked(), ["g1"], "{words}");
         d.assert_untouched(&words);
         d.assert_nowhere(&[&PNG[..24]], &r.text).await;
+        d.assert_safe();
+    }
+    // In a body cut off for its length, so read as it came: a line break
+    // before the link is an escape there.
+    for status in [400, 500] {
+        let d = direct(true).await;
+        let words = format!("cannot decode\n{}{}", inline(), "A".repeat(80 * 1024));
+        d.answer_g1(refused(status, json!({"error": words})));
+        let r = d.post("/v1/chat/completions", image(inline()), &[]).await;
+        assert_eq!(r.status.is_success(), status == 500, "{}", r.text);
+        d.assert_nowhere(&[&PNG[..24], "AAAA"], &r.text).await;
+        let rows = format!("{:?}", d.h.services.db.recent_errors(1000).unwrap());
+        assert!(rows.contains("cannot decode") || status == 400, "{rows}");
         d.assert_safe();
     }
     // Said inside the reply, and by a lock's reason.

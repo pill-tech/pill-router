@@ -17,15 +17,28 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// A streamed reply: a reasoning item with `sealed`, then a message.
-fn reply(sealed: &str) -> Response {
-    let output = json!([
+/// A streamed reply: a reasoning item with `sealed`, in words too if asked for
+/// `tools`, then a message, or a call of the tool.
+fn reply(sealed: &str, tools: bool) -> Response {
+    let mut output = json!([
         {"id": "rs", "type": "reasoning", "summary": [], "encrypted_content": sealed},
         {"id": "m", "type": "message", "role": "assistant", "status": "completed",
             "content": [{"type": "output_text", "text": "pong", "annotations": []}]}]);
+    if tools {
+        output[0]["summary"] = json!([{"type": "summary_text", "text": THOUGHT}]);
+        output[1] = json!({"id": "f", "type": "function_call", "call_id": "call_1",
+            "name": "look", "arguments": "{}", "status": "completed"});
+    }
     let mut events = vec![json!({"type": "response.created",
         "response": {"id": "r", "model": "grok-9", "status": "in_progress"}})];
     for (i, item) in output.as_array().unwrap().iter().enumerate() {
+        if item["type"] == "function_call" {
+            events.push(
+                json!({"type": "response.output_item.added", "output_index": i, "item": item}),
+            );
+            events.push(json!({"type": "response.function_call_arguments.delta",
+                "output_index": i, "item_id": "f", "delta": item["arguments"]}));
+        }
         events.push(json!({"type": "response.output_item.done", "output_index": i, "item": item}));
     }
     events.push(
@@ -39,6 +52,8 @@ fn reply(sealed: &str) -> Response {
         .collect::<String>())
 }
 
+const THOUGHT: &str = "I think so";
+
 struct Setup {
     h: Harness,
     plan: Recorder,
@@ -47,8 +62,9 @@ struct Setup {
     down: Arc<AtomicBool>,
 }
 
-/// `grok-9` on a Grok plan connected directly, then on a Responses provider.
-async fn setup() -> Setup {
+/// `grok-9` on a Grok plan connected directly, then on a provider that speaks
+/// `dialect`.
+async fn setup(dialect: &str) -> Setup {
     let (plan, api, down) = (
         Recorder::default(),
         Recorder::default(),
@@ -62,16 +78,30 @@ async fn setup() -> Setup {
                 let (rec, down) = (rec.clone(), down.clone());
                 async move {
                     rec.record(&h, &b);
+                    let tools = rec.last_body().get("tools").is_some();
                     match down.load(Ordering::SeqCst) {
                         true => json_resp(500, json!({"error": "broken"})),
-                        false => reply(sealed),
+                        false => reply(sealed, tools),
                     }
                 }
             }),
         ))
     };
     let xai = serve(&plan, "sealed-for-the-plan", down.clone()).await;
-    let other = serve(&api, "sealed-for-the-api", Arc::default()).await;
+    let (other, path) = match dialect {
+        "anthropic_messages" => {
+            let rec = api.clone();
+            let answer = post(move |h: HeaderMap, b: Bytes| async move {
+                rec.record(&h, &b);
+                sse(anthropic_text_sse("pong"))
+            });
+            (spawn(Router::new().route("/v1/messages", answer)).await, "")
+        }
+        _ => {
+            let sealed = "sealed-for-the-api";
+            (serve(&api, sealed, Arc::default()).await, "/v1")
+        }
+    };
     let h = Harness::new(&format!(
         r#"
         [pollers]
@@ -82,8 +112,8 @@ async fn setup() -> Setup {
         http_oauth_enabled = true
         [[api_providers]]
         id = "api"
-        dialect = "openai_responses"
-        base_url = "{other}/v1"
+        dialect = "{dialect}"
+        base_url = "{other}{path}"
         [[models]]
         model = "grok-9"
         [[models.tiers]]
@@ -119,7 +149,7 @@ fn sealed_in(body: &Value) -> Vec<&str> {
 /// provider the next turn fails over to, which still gets its own.
 #[tokio::test]
 async fn a_plans_sealed_reasoning_never_reaches_an_api_provider() {
-    let s = setup().await;
+    let s = setup("openai_responses").await;
     let turn = |input: Value| json!({"model": "grok-9", "input": input});
     let user = json!({"type": "message", "role": "user", "content": "ping"});
     let (status, _, text) = s.h.post("/v1/responses", turn(json!([user]))).await;
@@ -153,6 +183,63 @@ async fn a_plans_sealed_reasoning_never_reaches_an_api_provider() {
     let (status, _, text) = s.h.post("/v1/responses", turn(json!(input))).await;
     assert_eq!(status, StatusCode::OK, "{text:?}");
     assert_eq!(sealed_in(&s.plan.last_body()), ["sealed-for-the-plan"]);
+
+    // Nor does a provider of the Anthropic format, to which a stored signature
+    // would be put back, whoever sent the block and in whatever form.
+    let s = setup("anthropic_messages").await;
+    let tools = json!([{"name": "look", "input_schema": {"type": "object"}}]);
+    let thinking = json!({"type": "enabled", "budget_tokens": 1024});
+    let turn = |messages: &[Value]| {
+        json!({"model": "grok-9", "max_tokens": 4096, "messages": messages,
+            "tools": tools, "thinking": thinking})
+    };
+    let user = json!({"role": "user", "content": "ping"});
+    let (status, _, text) =
+        s.h.post("/v1/messages", turn(std::slice::from_ref(&user)))
+            .await;
+    assert_eq!(status, StatusCode::OK, "{text:?}");
+    let first: Value = serde_json::from_slice(&text).unwrap();
+    assert_eq!(s.api.count(), 0);
+    let blocks = first["content"].as_array().unwrap();
+    assert_eq!(blocks[0]["thinking"], THOUGHT, "{first}");
+    let call = blocks.last().unwrap();
+    assert_eq!(call["type"], "tool_use", "{first}");
+
+    s.down.store(true, Ordering::SeqCst);
+    let sealed = "sealed-for-the-plan";
+    let result = json!({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": call["id"], "content": "seen"}]});
+    for block in [
+        blocks[0].clone(),
+        json!({"type": "thinking", "thinking": THOUGHT, "signature": sealed}),
+        json!({"type": "thinking", "thinking": "other words", "signature": sealed}),
+        json!({"type": "redacted_thinking", "data": sealed}),
+    ] {
+        let said = json!({"role": "assistant", "content": [block, call]});
+        let messages = [user.clone(), said, result.clone()];
+        let asked = s.api.count();
+        let (status, _, text) = s.h.post("/v1/messages", turn(&messages)).await;
+        assert_eq!(status, StatusCode::OK, "{block}: {text:?}");
+        assert_eq!(s.api.count(), asked + 1, "{block}");
+        let got = s.api.last_body();
+        assert!(!got.to_string().contains(sealed), "{block}: {got}");
+        // A turn that calls a tool and lost its thinking cannot go on
+        // thinking: the rest of it goes, without.
+        let said = got["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(said.len(), 1, "{block}: {got}");
+        assert_eq!(said[0]["type"], "tool_use", "{block}: {got}");
+        assert!(got.get("thinking").is_none(), "{block}: {got}");
+        // Without a tool call it may.
+        let said = json!({"role": "assistant", "content": [block,
+            {"type": "text", "text": "pong"}]});
+        let messages = [user.clone(), said, user.clone()];
+        let (status, _, text) = s.h.post("/v1/messages", turn(&messages)).await;
+        assert_eq!(status, StatusCode::OK, "{block}: {text:?}");
+        let got = s.api.last_body();
+        assert!(!got.to_string().contains(sealed), "{block}: {got}");
+        assert_eq!(got["thinking"], thinking, "{block}: {got}");
+        s.h.router.locks().clear(&account_key("g1"));
+    }
 }
 
 /// The router fetches a remote image itself: xAI gets the image, never the
@@ -173,7 +260,7 @@ async fn a_remote_image_is_fetched_and_sent_inline() {
             .route("/page", get(|| async { "<html>" })),
     )
     .await;
-    let s = setup().await;
+    let s = setup("openai_responses").await;
     let with = |path: &str| {
         json!({"model": "grok-9", "input": [{"type": "message", "role": "user", "content": [
             {"type": "input_image", "image_url": format!("{files}{path}?sig=mine")}]}]})

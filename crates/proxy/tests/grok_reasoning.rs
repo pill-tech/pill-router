@@ -917,6 +917,7 @@ fn replayed_logged_blobs_never_push_out_private_reasoning() {
             GROK,
             ns,
             &store,
+            |_| false,
         )
     };
     to_grok(&mut body, logged);
@@ -1055,6 +1056,7 @@ fn empty_summaries_are_never_looked_up_by_text() {
         GROK,
         ns,
         &store,
+        |_| false,
     );
     assert_eq!(body, sent);
 
