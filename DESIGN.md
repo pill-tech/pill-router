@@ -278,6 +278,9 @@ first, plain sentences in ink, Signal kept for the one number that matters.
   flush with the left edge of the heading or label above it. No negative inline-start margins.
   In the sidebar the brand lockup, the group labels, the nav pills' outer boxes and the footer
   controls all start on the sidebar's own padding edge; nothing gets an extra inline-start inset.
+- **Pickers:** one segmented row. On phones, a picker with more or longer names than one row holds
+  (the five providers in Add account) becomes separate pills that wrap with 8px gaps, no track
+  behind them, flush with the label above; the chosen one is filled like a primary button.
 - **Touch targets:** on touch, every control takes a 44x44 tap. Phones grow the controls themselves
   to 44px; coarse pointers at desktop widths keep the desktop look and add an invisible `::after`
   hit box that never overlaps a neighbour's (so the tablet sidebar nav gap is 10px, not 2px, and
@@ -294,11 +297,16 @@ first, plain sentences in ink, Signal kept for the one number that matters.
   by `tier_weight / total_weight`, in the same order on both strips, so account N lines up. An
   account never polled draws no ink at all and reads "Not checked yet".
 - **Account states:** four glyphs with plain words: `●` Ready (muted "Low" when nearly spent),
-  `◐` Waiting on 5h, `○` Week spent or Group spent, `⊘` Needs sign-in, Locked or Disabled. Only a
-  needed sign-in takes a Signal glyph. A poll older than 15 minutes mutes the row's solid ink to
+  `◐` Waiting on 5h, `○` Week spent, Month spent or Group spent, `⊘` Needs sign-in, Locked or
+  Disabled. Only a needed sign-in takes a Signal glyph. A poll older than 15 minutes mutes the row's solid ink to
   Ash and shows its age (the row's own `is-stale` modifier; the rest of the row keeps its type).
   A model group out for its week reads "spent"; one behind a full 5h window reads "waiting"; one a
   provider flag holds back with weekly room left reads "unavailable".
+- **Weekly and monthly plans:** a plan is named after the long window that meters it. A Grok plan
+  metered by the month reads "Month" in its row and drawer, "Month left" in the provider header,
+  "Month spent" in the row, the Wall and the drawer, and "Month refills" in the forecast, never
+  "Week". A provider with both kinds says "Quota left", and "Quota spent" where one label stands
+  for both. A skipped month reads "Out of quota (Monthly)".
 - **Resting:** an account its operator set to Rest (and not disabled, needing sign-in or locked)
   reads `⊘ Resting` in the muted ink, never Signal. It is read from the routing priority or the
   `rest` binding, never from the quota state. It draws no solid ink on either bar; its weekly room

@@ -52,6 +52,20 @@ export const EVENT_WORD: Record<ForecastEventKind, string> = {
   exhaust_7d: "Week runs out",
 }
 
+const MONTH_EVENT: Partial<Record<ForecastEventKind, string>> = { reset_7d: "Month refills", exhaust_7d: "Month runs out" }
+
+/** What an event is called, by the long window of the plan it is about. */
+export function eventWord(e: { kind: ForecastEventKind; monthly?: boolean }): string {
+  return (e.monthly && MONTH_EVENT[e.kind]) || EVENT_WORD[e.kind]
+}
+
+/** What a lane's state is called; `lanes`: every account it stands for, which may differ in their long window. */
+export function laneWord(state: LaneState, lanes: Array<Pick<AccountSwimlane, "monthly">>): string {
+  const months = lanes.filter((l) => l.monthly).length
+  if (state !== "week_spent" || months === 0) return LANE_WORD[state] ?? state
+  return months === lanes.length ? "Month spent" : "Quota spent"
+}
+
 /**
  * What the dashed line compares against. `resets`: the live plan with and without its planned resets. `preview`:
  * a what-if with a previewed reset, against the same what-if without it. `none`: a what-if with no reset to
@@ -345,7 +359,7 @@ export function Swimlanes({ lanes, points, horizonHours, now }: { lanes: Account
                 if (x1 - x0 <= 0) return null
                 return (
                   <rect key={j} className={`ln ln-${s.state}`} x={x0} y={top + 15} width={Math.max(0.5, x1 - x0 - 1)} height={LANE} fill={s.state === "waiting_5h" ? `url(#${hatchId})` : undefined}>
-                    <title>{`${l.account_label}${l.estimated ? " (estimated)" : ""}: ${LANE_WORD[s.state] ?? s.state} ${when(s.start_t, now)} to ${when(s.end_t, now)}`}</title>
+                    <title>{`${l.account_label}${l.estimated ? " (estimated)" : ""}: ${laneWord(s.state, [l])} ${when(s.start_t, now)} to ${when(s.end_t, now)}`}</title>
                   </rect>
                 )
               })}
@@ -356,7 +370,7 @@ export function Swimlanes({ lanes, points, horizonHours, now }: { lanes: Account
                   if (ex < M.l || ex > W - M.r) return null
                   return (
                     <line key={`e${j}`} className={e.kind === "grant_redeem" ? "ev ev-grant" : "ev"} x1={ex} x2={ex} y1={top + 13} y2={top + 15 + LANE + 2}>
-                      <title>{`${EVENT_WORD[e.kind]} ${when(e.at, now)}`}</title>
+                      <title>{`${eventWord(e)} ${when(e.at, now)}`}</title>
                     </line>
                   )
                 })}
@@ -370,7 +384,7 @@ export function Swimlanes({ lanes, points, horizonHours, now }: { lanes: Account
           .map((s) => (
             <span key={s}>
               <i className={`lnl ln-${s}`} />
-              {LANE_WORD[s] ?? s}
+              {laneWord(s, lanes.filter((l) => l.segments.some((g) => g.state === s)))}
             </span>
           ))}
         <span>

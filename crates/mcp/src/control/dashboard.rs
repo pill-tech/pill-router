@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use pill_router_core::SubscriptionProvider;
-use pill_router_core::config::RouterConfig;
+use pill_router_core::config::{AccountConfig, RouterConfig};
 use pill_router_core::provider::antigravity_family;
 use pill_router_core::quota::{
     ANTIGRAVITY_CLAUDE_GPT, ANTIGRAVITY_GEMINI, AccountQuota, PLAN_NOT_INCLUDED,
@@ -94,6 +94,18 @@ pub fn plain_skip_reason(code: &str) -> &'static str {
         "INELIGIBLE" if rest == "GEMINI" || rest == "GEMINI_ARGON" => "Not eligible (Gemini)",
         _ if upper.starts_with("INELIGIBLE") => "Not available right now",
         _ => "Unavailable",
+    }
+}
+
+/// [`plain_skip_reason`] of `account` (`None`: an API provider). Grok meters
+/// some plans by the month, kept in the window other providers have for a
+/// spend cap.
+fn account_skip_reason(account: Option<&AccountConfig>, code: &str) -> &'static str {
+    let grok = account.is_some_and(|a| a.provider == SubscriptionProvider::Grok);
+    if grok && code.eq_ignore_ascii_case("EXHAUSTED:spend_cap") {
+        "Monthly cap spent"
+    } else {
+        plain_skip_reason(code)
     }
 }
 
@@ -556,6 +568,7 @@ impl ControlPlane {
             }
             let (kind, id) = split_target(&key);
             let paused = preview_paused(cfg, kind, id, code);
+            let account = cfg.account(id).filter(|_| kind == "subscription");
             let label = if kind == "subscription" {
                 account_label(cfg, id)
             } else {
@@ -567,7 +580,7 @@ impl ControlPlane {
                 "id": id,
                 "label": label,
                 "reason": code,
-                "plain_reason": if paused { "Paused" } else { plain_skip_reason(code) },
+                "plain_reason": if paused { "Paused" } else { account_skip_reason(account, code) },
                 "resets_at": if paused { None } else { resets_at },
             }));
         };
@@ -1409,6 +1422,27 @@ mod tests {
             ("PLAN_BLOCKED", "Unavailable"),
         ] {
             assert_eq!(plain_skip_reason(code), want, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_spent_grok_month_is_not_called_a_spend_cap() {
+        let account = |provider: &str| -> AccountConfig {
+            serde_json::from_value(json!({"id": "a", "provider": provider})).unwrap()
+        };
+        let (grok, codex) = (account("grok"), account("codex"));
+        let code = "EXHAUSTED:spend_cap";
+        assert_eq!(account_skip_reason(Some(&grok), code), "Monthly cap spent");
+        assert_eq!(account_skip_reason(Some(&codex), code), "Spend cap reached");
+        assert_eq!(
+            account_skip_reason(None, "MONTHLY_SPEND_CAP"),
+            "Spend cap reached"
+        );
+        for other in ["EXHAUSTED:seven_day", "RESTING"] {
+            assert_eq!(
+                account_skip_reason(Some(&grok), other),
+                plain_skip_reason(other)
+            );
         }
     }
 

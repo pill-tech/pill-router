@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { demoFetch } from "../api/demo"
 import type { Account, AccountCapacity, QuotaBucket, RouteTestReport } from "../api/types"
 import { AccountList, AccountRow, ProviderHead } from "../components/Capacity"
+import { eventWord, laneWord } from "../components/ForecastChart"
 import { deriveAccountCapacity, deriveProviderCapacity, planWindow, windowWord } from "../lib/capacity"
 import { capSkip, skipReason } from "../lib/format"
 import { Accounts } from "../views/Accounts"
@@ -175,5 +176,21 @@ describe("Grok's device sign-in", () => {
 
   test("the demo offers Grok as a device sign-in", async () => {
     expect(await demoFetch("POST", "/api/accounts/signin/start", { provider: "grok", label: "x" })).toMatchObject({ kind: "device_code", user_code: "WDJB-MJHT" })
+  })
+})
+
+describe("forecast words", () => {
+  test("a monthly plan's refill is the month's, and any other plan's the week's", () => {
+    expect(eventWord({ kind: "reset_7d", monthly: true })).toBe("Month refills")
+    expect(eventWord({ kind: "exhaust_7d", monthly: true })).toBe("Month runs out")
+    expect(eventWord({ kind: "reset_7d" })).toBe("Week refills")
+    expect(eventWord({ kind: "reset_5h" })).toBe("5h window refills")
+  })
+
+  test("a spent lane is named after the plans it stands for", () => {
+    expect(laneWord("week_spent", [{ monthly: true }])).toBe("Month spent")
+    expect(laneWord("week_spent", [{}])).toBe("Week spent")
+    expect(laneWord("week_spent", [{ monthly: true }, {}])).toBe("Quota spent")
+    expect(laneWord("ready", [{ monthly: true }])).toBe("Ready")
   })
 })

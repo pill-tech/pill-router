@@ -589,6 +589,8 @@ export interface SwimlaneEvent {
   wasted_pct: number
   wasted_usd: number
   calibrated: boolean
+  /** About a month, not a week (see `AccountSwimlane`). */
+  monthly?: boolean
 }
 
 export interface AccountSwimlane {
@@ -603,6 +605,8 @@ export interface AccountSwimlane {
   group?: string | null
   /** Its windows here are estimated (a Workspace Team seat). */
   estimated?: boolean
+  /** Its plan is metered by the month: `reset_7d`, `exhaust_7d` and `week_spent` are about a month. */
+  monthly?: boolean
 }
 
 export interface ForecastUnlock {
@@ -617,6 +621,8 @@ export interface ForecastUnlock {
   wasted_pct: number
   wasted_usd: number
   calibrated: boolean
+  /** About a month, not a week (see `AccountSwimlane`). */
+  monthly?: boolean
 }
 
 export interface WasteRisk {

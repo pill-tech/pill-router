@@ -2098,3 +2098,93 @@ fn antigravity_lanes_get_their_own_runway_series_and_swimlanes() {
     assert_eq!(third_cap.usable_now_pct, 100.0);
     assert_eq!(third_cap.counts.total, 1);
 }
+
+// ------------------------------------------------- Grok: a week or a month
+
+const GROK: SubscriptionProvider = SubscriptionProvider::Grok;
+
+/// The forecast of one Grok account over 30 days, in light demand, from the
+/// one window it reports: `used` percent, back in `reset_h` hours.
+fn grok_forecast(kind: BucketKind, used: f64, reset_h: i64) -> DetailedForecast {
+    let mut q = AccountQuota::new("g", GROK, now());
+    q.upsert_bucket(QuotaBucket::new(
+        BucketKey::new(kind),
+        used,
+        Some(now() + Duration::hours(reset_h)),
+    ));
+    let mut i = input(
+        vec![account("g", GROK, "SuperGrok")],
+        vec![q],
+        vec![],
+        flat_usage("acct:g", "grok-4.7", 0.01),
+    );
+    i.horizon_hours = Some(720);
+    detailed(&i)
+}
+
+fn refills(f: &DetailedForecast) -> Vec<(DateTime<Utc>, bool)> {
+    let refill = |k| matches!(k, ForecastEventKind::Reset5h | ForecastEventKind::Reset7d);
+    assert!(
+        f.swimlanes[0].events.iter().all(|e| !matches!(
+            e.kind,
+            ForecastEventKind::Reset5h | ForecastEventKind::Exhaust5h
+        )),
+        "{:?}",
+        f.swimlanes[0].events
+    );
+    let events = f.swimlanes[0].events.iter().filter(|e| refill(e.kind));
+    events.map(|e| (e.at, e.monthly)).collect()
+}
+
+#[test]
+fn a_spent_grok_month_is_out_until_its_own_date() {
+    let days = 17;
+    let f = grok_forecast(BucketKind::SpendCap, 100.0, days * 24);
+    let back = now() + Duration::days(days);
+    let lane = &f.swimlanes[0];
+    assert!(lane.monthly);
+    assert_eq!(refills(&f), [(back, true)]);
+    let first = &lane.segments[0];
+    assert_eq!(
+        (first.state, first.start_t, first.end_t),
+        (LaneState::WeekSpent, now(), back)
+    );
+    for p in &f.series[&GROK] {
+        assert_eq!(p.usable_pct_with > 0.0, p.t >= back, "{p:?}");
+    }
+    // One thing comes back, and the portal can call it a month.
+    let unlocks: Vec<_> = f.unlocks.iter().collect();
+    assert_eq!(unlocks.len(), 1, "{unlocks:?}");
+    assert_eq!((unlocks[0].at, unlocks[0].adds_account_pct), (back, 100.0));
+    let v = serde_json::to_value(unlocks[0]).unwrap();
+    assert_eq!(
+        (&v["kind"], &v["monthly"]),
+        (&"reset_7d".into(), &true.into())
+    );
+}
+
+#[test]
+fn a_half_used_grok_month_has_half_left() {
+    let f = grok_forecast(BucketKind::SpendCap, 50.0, 17 * 24);
+    let first = &f.swimlanes[0].segments[0];
+    assert_eq!(first.state, LaneState::Ready);
+    assert!((first.start_usable_pct - 50.0).abs() < 1.0, "{first:?}");
+    assert_eq!(refills(&f), [(now() + Duration::days(17), true)]);
+}
+
+#[test]
+fn a_grok_week_has_no_five_hour_window() {
+    let f = grok_forecast(BucketKind::SevenDay, 40.0, 50);
+    let lane = &f.swimlanes[0];
+    assert!(!lane.monthly);
+    let weeks = (0..4).map(|w| (now() + Duration::hours(50 + 168 * w), false));
+    assert_eq!(refills(&f), weeks.collect::<Vec<_>>());
+    assert!(
+        lane.segments
+            .iter()
+            .all(|s| s.state != LaneState::Waiting5h)
+    );
+    // Nothing new is said of a weekly plan.
+    let v = serde_json::to_value(lane).unwrap();
+    assert!(v.get("monthly").is_none() && v["events"][0].get("monthly").is_none());
+}
