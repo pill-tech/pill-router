@@ -63,7 +63,9 @@ pub struct PlannerInput {
     /// normal). A resting account serves nothing in the simulation, gets no
     /// grant schedule and no routing hint.
     pub routing_priorities: BTreeMap<String, RoutingPriority>,
-    /// Accounts account health excludes (broken, enforced). The simulation
+    /// Accounts account health excludes (broken, enforced), and Grok accounts
+    /// whose direct connection to xAI cannot be used (a sign-in file the
+    /// router cannot use, a CLI version xAI refuses). The simulation
     /// treats them as inactive, like resting accounts (no demand, no grant
     /// redeemed, none of their resets an unlock), and capacity counts them
     /// on their own (`excluded`).

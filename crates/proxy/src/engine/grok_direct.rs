@@ -175,7 +175,8 @@ pub(super) fn keep_model_off(
 }
 
 /// Whether an invalid request that reads like a model refusal is one, a 400 or
-/// the same inside a reply: it says of `model` itself that it does not exist, is not found or is not the account's to use.
+/// the same inside a reply: it says of `model` itself that it does not exist,
+/// is not found or is not the account's to use.
 /// One about a parameter or a tool is the client's to fix, and must not keep
 /// the account off the model.
 fn names_missing_model(text: &str, model: &str) -> bool {

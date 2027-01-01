@@ -270,9 +270,11 @@ export function Overview() {
                 // Each Antigravity lane is a pool of its own: its accounts, read on its families alone.
                 const caps = laneAccounts(snapshot.accounts, p)
                 if (caps.length === 0) return null
-                // The next account for a model this pool serves (a Gemini model for the Gemini lane).
+                // The next account for a model this pool serves (a Gemini model for the Gemini lane). The router may still
+                // try an excluded account first: that one is never next.
+                const out = new Set(caps.filter(isExcluded).map((c) => c.account_id))
                 const next = (data.next_up ?? []).find(
-                  (n) => n.next?.kind === "subscription" && n.next.provider === p.provider && (!p.group || laneOfModel(n.resolved || n.model) === p.group),
+                  (n) => n.next?.kind === "subscription" && n.next.provider === p.provider && !out.has(n.next.account_id ?? "") && (!p.group || laneOfModel(n.resolved || n.model) === p.group),
                 )
                 const nextId = next?.next?.kind === "subscription" ? next.next.account_id : null
                 return (

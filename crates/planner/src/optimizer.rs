@@ -254,7 +254,7 @@ pub fn build_world(input: &PlannerInput) -> (World, Calibration) {
         a.active = false;
         a.plan_excluded = true;
     }
-    // A broken account health excludes serves nothing, like a resting one:
+    // An excluded account serves nothing, like a resting one:
     // no demand, no grant redeemed, and none of its resets counts as an
     // unlock of the pool.
     for a in accounts

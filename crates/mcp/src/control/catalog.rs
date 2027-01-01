@@ -1,10 +1,10 @@
 //! Control-plane operations over accounts, model routes, API providers, policy,
 //! usage and errors. Every DTO here is secret-free by construction.
 
-use chrono::Duration;
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pill_router_acp::HomeWork;
 use pill_router_core::catalog::{DiscoveredSourceKind, RouteSource};
@@ -199,10 +199,13 @@ impl ControlPlane {
             || quota.as_ref().is_some_and(|q| q.validation_required);
         // What keeps requests off a direct connection, which the account's
         // checks go around: they ask its CLI.
-        let skipped = self.direct_connection_problem(acct);
+        let skipped = self
+            .direct_connection_problem(acct)
+            .filter(|_| !needs_signin && !validation_required);
+        let direct_problem = skipped.as_ref().map(|(code, _)| *code);
         let (status, last_error) = match skipped {
-            Some(why) if !needs_signin && !validation_required => ("error".to_string(), Some(why)),
-            _ => (status, rec.as_ref().and_then(|r| r.last_error.clone())),
+            Some((_, why)) => ("error".to_string(), Some(why)),
+            None => (status, rec.as_ref().and_then(|r| r.last_error.clone())),
         };
         Ok(json!({
             "id": acct.id,
@@ -227,6 +230,7 @@ impl ControlPlane {
             "validation_required": validation_required,
             "expiring_soon": expiring_soon,
             "last_error": last_error,
+            "direct_problem": direct_problem,
             "last_checked_at": rec.as_ref().and_then(|r| r.last_checked_at),
             "credential_expires_at": rec.as_ref().and_then(|r| r.credential_expires_at),
             "buckets": quota.as_ref().map(|q| q.buckets.clone()).unwrap_or_default(),
@@ -245,18 +249,31 @@ impl ControlPlane {
         }))
     }
 
+    /// The accounts that serve no `/v1` request now though they are on and
+    /// signed in, for [`pill_router_planner::PlannerInput::health_excluded`]:
+    /// those account health excludes, and those with a
+    /// [`Self::direct_connection_problem`].
+    pub(crate) fn excluded_accounts(&self, now: DateTime<Utc>) -> BTreeSet<String> {
+        let cfg = self.config.current();
+        let direct = cfg.accounts.iter();
+        let direct = direct.filter(|a| self.direct_connection_problem(a).is_some());
+        let broken = self.health.excluded_until(now).into_keys();
+        broken.chain(direct.map(|a| a.id.clone())).collect()
+    }
+
     /// Why requests skip `acct`, a Grok account connected to xAI directly, as
-    /// far as its owner can do something about it.
-    fn direct_connection_problem(&self, acct: &AccountConfig) -> Option<String> {
+    /// far as its owner can do something about it: a code, and the words.
+    fn direct_connection_problem(&self, acct: &AccountConfig) -> Option<(&'static str, String)> {
         if acct.provider != SubscriptionProvider::Grok || !acct.enabled || !acct.http_oauth_enabled
         {
             return None;
         }
         if self.router.cli_versions().too_old(&acct.id) {
-            return Some(pill_router_core::grok::CLI_TOO_OLD.to_string());
+            return Some(("cli_too_old", pill_router_core::grok::CLI_TOO_OLD.into()));
         }
         let home = pill_router_acp::harness::account_home(&self.data_dir, acct.provider, &acct.id);
-        pill_router_acp::credentials::unusable_sign_in(&home).map(|why| why.to_string())
+        pill_router_acp::credentials::unusable_sign_in(&home)
+            .map(|why| ("bad_sign_in_file", why.to_string()))
     }
 
     pub async fn accounts_list(&self) -> Result<Value, ControlError> {

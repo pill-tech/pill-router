@@ -230,9 +230,9 @@ impl ControlPlane {
         input.active_model_locks = self.hard_model_locks();
         // Resting accounts serve nothing and get no grant schedule.
         input.routing_priorities = self.router.priorities().snapshot();
-        // Broken accounts health excludes serve nothing either; capacity
-        // counts them on their own.
-        input.health_excluded = self.health.excluded_until(input.now).into_keys().collect();
+        // Excluded accounts serve nothing either; capacity counts them on
+        // their own.
+        input.health_excluded = self.excluded_accounts(input.now);
         Ok(input)
     }
 
@@ -304,9 +304,12 @@ impl ControlPlane {
             if let Ok(plan) = self.router.plan_readonly(&cfg, &m.model, None) {
                 for t in &plan.tiers {
                     match &t.kind {
-                        PlannedTierKind::Subscription { candidates, .. } => {
-                            remaining.extend(candidates.iter().map(|c| c.remaining_pct))
-                        }
+                        PlannedTierKind::Subscription { candidates, .. } => remaining.extend(
+                            candidates
+                                .iter()
+                                .filter(|c| !capacity.excludes(&c.account_id))
+                                .map(|c| c.remaining_pct),
+                        ),
                         PlannedTierKind::Api { providers } => api_tiers += providers.len(),
                     }
                 }

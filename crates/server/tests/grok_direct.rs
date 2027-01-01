@@ -14,7 +14,10 @@ use common::*;
 use parking_lot::Mutex;
 use pill_router_core::SubscriptionProvider;
 use pill_router_core::config::HarnessBinary;
+use pill_router_core::credentials::OAuthCredential;
+use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::routing::{LockKind, QuotaLock, account_key, account_model_key};
+use pill_router_planner::{ForecastOptions, LaneState, build_detailed_forecast};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1664,6 +1667,197 @@ async fn a_cli_xai_finds_too_old_is_shown_until_a_request_works() {
     assert_eq!(shown["status"], "active");
     assert_eq!(shown["last_error"], Value::Null);
     d.assert_safe();
+}
+
+/// Both accounts signed in and polled, with 60% and 80% of their week left.
+async fn polled() -> Direct {
+    let d = direct(true).await;
+    for (id, used) in [("g1", 40.0), ("g2", 20.0)] {
+        let s = &d.h.services;
+        let kept = OAuthCredential {
+            access_token: access(id).into(),
+            ..Default::default()
+        };
+        s.db.set_account_credential(&s.vault, id, &kept.to_secret(), None)
+            .unwrap();
+        flag(&d, id, used, |_| ());
+    }
+    d
+}
+
+/// A reading of `id`'s week, changed by `f`.
+fn flag(d: &Direct, id: &str, used: f64, f: impl Fn(&mut AccountQuota)) {
+    let now = Utc::now();
+    let mut q = AccountQuota::new(id, GROK, now);
+    let (week, ends) = (BucketKind::SevenDay, now + chrono::Duration::hours(100));
+    q.upsert_bucket(QuotaBucket::new(BucketKey::new(week), used, Some(ends)));
+    f(&mut q);
+    d.h.services.pool.quotas().upsert(q);
+}
+
+/// `g1` counts as `state` and has the code `problem`: only a ready one is
+/// usable, has a place in the order and serves in the forecast. `g2` always
+/// does, and is next without it.
+async fn assert_counts(d: &Direct, state: &str, problem: Option<&str>, what: &str) {
+    let control = &d.h.services.control;
+    let ready = state == "ready";
+    let v = control.quotas_summary().await.unwrap();
+    let of = |list: &Value, key: &str, id: &str| {
+        let all = list.as_array().unwrap();
+        all.iter().find(|x| x[key] == id).unwrap().clone()
+    };
+    let pool = of(&v["capacity"]["providers"], "provider", "grok");
+    let states = ["ready", "excluded", "locked", "needs_signin", "disabled"];
+    for s in states {
+        let want = usize::from(s == state) + usize::from(s == "ready");
+        assert_eq!(pool["counts"][s], want, "{what}: {s}");
+    }
+    assert_eq!(pool["next_unlock"], Value::Null, "{what}");
+    let usable = match state {
+        "ready" => 70.0,
+        // Out of the pool altogether.
+        "disabled" => 80.0,
+        _ => 40.0,
+    };
+    assert_eq!(pool["usable_now_pct"], usable, "{what}");
+
+    let account = |id| of(&v["capacity"]["accounts"], "account_id", id);
+    let (g1, g2) = (account("g1"), account("g2"));
+    assert_eq!(
+        g1["usable_now_pct"],
+        if ready { 60.0 } else { 0.0 },
+        "{what}"
+    );
+    let rank = if ready { json!(0) } else { Value::Null };
+    assert_eq!(g1["route_rank"], rank, "{what}");
+    assert_eq!(g2["route_rank"], usize::from(ready), "{what}");
+
+    let model = of(&v["models"], "model", "grok-9");
+    let serving = 1 + usize::from(ready);
+    assert_eq!(model["ready_accounts"], serving, "{what}");
+    assert_eq!(model["subscription_accounts_available"], serving, "{what}");
+    assert_eq!(model["pooled_remaining_pct"], usable, "{what}");
+    let next = if ready { "g1" } else { "g2" };
+    assert_eq!(model["next_account_id"], next, "{what}");
+
+    // A pass of its own.
+    let input = control.planner_input(None).unwrap();
+    let f = build_detailed_forecast(&input, &[], &ForecastOptions::default());
+    let serves = |id: &str| {
+        let mut lanes = f.swimlanes.iter().filter(|l| l.account_id == id);
+        lanes.any(|l| l.segments.iter().any(|s| s.state == LaneState::Ready))
+    };
+    assert_eq!((serves("g1"), serves("g2")), (ready, true), "{what}");
+
+    assert_eq!(
+        d.view("g1").await["direct_problem"],
+        json!(problem),
+        "{what}"
+    );
+}
+
+/// Capacity leaves an account out while its direct connection cannot be used,
+/// and has it back at the next read.
+#[tokio::test]
+async fn an_unusable_direct_connection_is_no_capacity() {
+    let d = polled().await;
+    let versions = d.h.services.pool.cli_versions();
+    const FILE: Option<&str> = Some("bad_sign_in_file");
+    const OLD: Option<&str> = Some("cli_too_old");
+    assert_counts(&d, "ready", None, "at first").await;
+
+    d.set("g1", ".grok/auth.json", "no sign-in");
+    assert_counts(&d, "excluded", FILE, "a bad file").await;
+    d.sign_in("g1", &access("g1"), 3600);
+    assert_counts(&d, "ready", None, "repaired").await;
+
+    versions.refused("g1", &versions.get("g1"));
+    assert_counts(&d, "excluded", OLD, "an old CLI").await;
+    versions.accepted("g1");
+    assert_counts(&d, "ready", None, "a request worked").await;
+    versions.refused("g1", &versions.get("g1"));
+    versions.set("g1", "9.9.9");
+    assert_counts(&d, "ready", None, "another version").await;
+
+    // The short lock of a request that failed by it does not win.
+    d.answer_g1(refused(426, json!({"error": "Upgrade required"})));
+    d.chat().await;
+    d.assert_paused("refused");
+    assert_counts(&d, "excluded", OLD, "paused").await;
+    // Routing is as it was: tried again after the lock, and back by itself.
+    d.h.services.pool.locks().clear(&account_key("g1"));
+    d.answer(|_| streamed(&[says("pong")]));
+    d.chat().await;
+    assert_eq!(d.asked(), ["g1", "g2", "g1"]);
+    assert_counts(&d, "ready", None, "tried again").await;
+    d.assert_safe();
+}
+
+/// What an account is counted as without it stays: behind its CLI, switched
+/// off, or in need of a sign-in or a verification.
+#[tokio::test]
+async fn an_unusable_direct_connection_wins_over_nothing_else() {
+    for (what, state) in [
+        ("behind its CLI", "ready"),
+        ("disabled", "disabled"),
+        ("signed out", "needs_signin"),
+        ("to verify", "needs_signin"),
+    ] {
+        let d = polled().await;
+        d.set("g1", ".grok/auth.json", "no sign-in");
+        match what {
+            "behind its CLI" => switch_off(&d, &["g1"]),
+            "disabled" => {
+                let off = json!({"account_id": "g1", "enabled": false});
+                d.h.services.control.account_toggle(off).await.unwrap();
+            }
+            "signed out" => flag(&d, "g1", 40.0, |q| q.needs_signin = true),
+            _ => flag(&d, "g1", 40.0, |q| q.validation_required = true),
+        }
+        assert_counts(&d, state, None, what).await;
+    }
+
+    // Never signed in: no file, and nothing stored.
+    let d = direct(true).await;
+    std::fs::remove_file(d.home("g1").join(".grok/auth.json")).unwrap();
+    let v = d.h.services.control.quotas_summary().await.unwrap();
+    let all = v["capacity"]["accounts"].as_array().unwrap();
+    let g1 = all.iter().find(|a| a["account_id"] == "g1").unwrap();
+    assert_eq!(
+        (&g1["state"], &g1["excluded"]),
+        (&json!("needs_signin"), &json!(false))
+    );
+    assert_eq!(d.view("g1").await["direct_problem"], Value::Null);
+}
+
+/// The direct connection of another provider has no such file or version.
+#[tokio::test]
+async fn only_grok_is_left_out_for_its_direct_connection() {
+    let d = direct(false).await;
+    let s = &d.h.services;
+    let mut on = s.config.current().account("g1").unwrap().clone();
+    on.http_oauth_enabled = true;
+    for provider in [
+        SubscriptionProvider::ClaudeCode,
+        SubscriptionProvider::Codex,
+    ] {
+        on.id = format!("{}-direct", provider.as_str());
+        on.provider = provider;
+        let add = |c: &mut pill_router_core::RouterConfig| {
+            c.accounts.push(on.clone());
+            Ok(())
+        };
+        s.config.update(add).unwrap();
+        let data = s.config.current().server.data_dir.clone();
+        let home = pill_router_acp::harness::account_home(&data, provider, &on.id);
+        std::fs::create_dir_all(home.join(".grok")).unwrap();
+        std::fs::write(home.join(".grok/auth.json"), "no sign-in").unwrap();
+        s.pool.cli_versions().refused(&on.id, "1.0.122");
+        assert!(s.pool.cli_versions().too_old(&on.id));
+        assert_eq!(d.view(&on.id).await["direct_problem"], Value::Null);
+    }
+    let input = s.control.planner_input(None).unwrap();
+    assert!(input.health_excluded.is_empty());
 }
 
 /// A request waits for the CLI no longer than it may take itself. The renewal

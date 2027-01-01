@@ -144,7 +144,7 @@ pub struct AccountCapacity {
     /// trapped and it is counted under [`StateCounts::resting`].
     #[serde(default)]
     pub routing_priority: RoutingPriority,
-    /// Account health excludes it (broken, enforced): unless disabled or
+    /// It is in [`PlannerInput::health_excluded`]: unless disabled or
     /// needing sign-in, it serves nothing (its weekly room counts as
     /// trapped, it is never low nor the next unlock) and is counted under
     /// [`StateCounts::excluded`], never as locked or ready.
@@ -172,8 +172,9 @@ pub struct StateCounts {
     /// sign-in or locked), counted here instead of under their quota state.
     #[serde(default)]
     pub resting: usize,
-    /// Accounts account health excludes (broken, enforced; not disabled or
-    /// needing sign-in), counted here instead of under their quota state.
+    /// Accounts in [`PlannerInput::health_excluded`] (broken, or a direct
+    /// connection that cannot be used; not disabled or needing sign-in),
+    /// counted here instead of under their quota state.
     #[serde(default)]
     pub excluded: usize,
 }
@@ -188,15 +189,15 @@ fn is_resting(routing_priority: RoutingPriority, state: AccountState) -> bool {
         )
 }
 
-/// Whether `a` counts as excluded by account health: a gate that only
+/// Whether an account counts as excluded: a gate that only
 /// disabled and needing sign-in win over (it wins over a lock and over the
 /// routing priority).
 fn is_excluded(excluded: bool, state: AccountState) -> bool {
     excluded && !matches!(state, AccountState::Disabled | AccountState::NeedsSignin)
 }
 
-/// Whether the account serves nothing now: resting, or excluded by
-/// account health (see [`is_resting`], [`is_excluded`]).
+/// Whether the account serves nothing now: resting or excluded (see
+/// [`is_resting`], [`is_excluded`]).
 fn held_back(a: &AccountCapacity) -> bool {
     is_resting(a.routing_priority, a.state) || is_excluded(a.excluded, a.state)
 }
@@ -342,6 +343,11 @@ impl PoolCapacitySnapshot {
 
     pub fn account(&self, id: &str) -> Option<&AccountCapacity> {
         self.accounts.iter().find(|a| a.account_id == id)
+    }
+
+    /// Whether `id` is an [`AccountCapacity::excluded`] account.
+    pub fn excludes(&self, id: &str) -> bool {
+        self.account(id).is_some_and(|a| a.excluded)
     }
 }
 

@@ -760,15 +760,15 @@ const GROK_QA_SEEDS: Seed[] = [
 ]
 
 /** Why the router skips them, in its own words. */
-const GROK_QA_ERRORS: Record<string, string> = {
-  [GROK_QA.oldCli]: "xAI refused this Grok CLI version: update the Grok CLI",
-  [GROK_QA.badFile]: "no usable Grok token: its sign-in file cannot be read",
+const GROK_QA_ERRORS: Record<string, Pick<Account, "direct_problem" | "last_error">> = {
+  [GROK_QA.oldCli]: { direct_problem: "cli_too_old", last_error: "xAI refused this Grok CLI version: update the Grok CLI" },
+  [GROK_QA.badFile]: { direct_problem: "bad_sign_in_file", last_error: "no usable Grok token: its sign-in file cannot be read" },
 }
 
 /** As the router shows it: the reason stands only while the account is on and connected directly. */
 function grokConnection(a: Account): Account {
   const why = GROK_QA_ERRORS[a.id]
-  return grokScenario && why && a.enabled && a.http_oauth_enabled ? { ...a, status: "error", last_error: why } : a
+  return grokScenario && why && a.enabled && a.http_oauth_enabled ? { ...a, status: "error", ...why } : a
 }
 
 // ---------------------------------------------------------------- mutable state
