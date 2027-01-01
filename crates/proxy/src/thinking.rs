@@ -134,7 +134,7 @@ fn is_openai_blob(blob: &str) -> bool {
     blob.starts_with("gAAA")
 }
 
-/// Store key (and value) recording which family produced `blob`, an opaque
+/// Hash under which the store records which family produced `blob`, an opaque
 /// reasoning value (a thinking signature, an `encrypted_content` or the
 /// `data` of a `redacted_thinking` block), whatever its text: omitted
 /// thinking and most of xAI's reasoning items have none to key one by.
@@ -154,8 +154,7 @@ fn recorded_family(
     if blob.is_empty() {
         return None;
     }
-    let key = blob_key(blob);
-    store.producing_family(ns, &key, &key)
+    store.blob_family(ns, &blob_key(blob))
 }
 
 /// Which family `sig` was captured for with the thinking `text`. Nothing is
@@ -816,8 +815,7 @@ impl SignatureCapture {
         if blob.is_empty() {
             return;
         }
-        let key = blob_key(blob);
-        if let Err(e) = store.capture_family(ns, self.family, &key, &key) {
+        if let Err(e) = store.record_blob(ns, self.family, &blob_key(blob)) {
             tracing::warn!(error = %e, "recording a reasoning blob's family failed");
         }
     }

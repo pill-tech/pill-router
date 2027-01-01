@@ -1460,6 +1460,16 @@ impl Database {
         })
     }
 
+    pub fn delete_signature(&self, family: &str, key: &str) -> CoreResult<()> {
+        self.with(|c| {
+            c.execute(
+                "DELETE FROM thought_signatures WHERE family=?1 AND sig_key=?2",
+                params![family, key],
+            )
+        })?;
+        Ok(())
+    }
+
     /// Every persisted `(family, signature)` captured for `key` across the
     /// given families: one statement (one connection lock), resolved through
     /// the `(family, sig_key)` primary key.

@@ -15,7 +15,9 @@ use pill_router_core::signatures::{SignatureNamespace, ThoughtSignatureStore, si
 use pill_router_core::{ApiDialect, ModelFamily};
 use pill_router_proxy::canonical::{CanonMessage, CanonicalRequest, ContentPart, Role};
 use pill_router_proxy::state::{ProxyDeps, ProxyState};
-use pill_router_proxy::thinking::{sanitize_passthrough_json, sanitize_signatures};
+use pill_router_proxy::thinking::{
+    SignatureCapture, sanitize_passthrough_json, sanitize_signatures,
+};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -381,14 +383,24 @@ async fn anthropic_upstream(
     model: &'static str,
     content: fn(usize) -> Value,
 ) -> String {
+    anthropic_upstream_as(rec, move |_| model, content).await
+}
+
+/// [`anthropic_upstream`], whose `n`th reply names the model `model(n)`.
+async fn anthropic_upstream_as(
+    rec: &Recorder,
+    model: impl Fn(usize) -> &'static str + Clone + Send + Sync + 'static,
+    content: fn(usize) -> Value,
+) -> String {
     let rec = rec.clone();
     spawn(Router::new().route(
         "/v1/messages",
         post(move |h: HeaderMap, b: Bytes| {
-            let rec = rec.clone();
+            let (rec, model) = (rec.clone(), model.clone());
             async move {
                 rec.record(&h, &b);
                 let content = content(rec.count());
+                let model = model(rec.count());
                 let head = json!({"id": "msg_1", "type": "message", "role": "assistant",
                     "model": model, "usage": {"input_tokens": 9, "output_tokens": 3}});
                 if rec.last_body()["stream"] != true {
@@ -431,8 +443,15 @@ async fn anthropic_upstream(
     .await
 }
 
-/// Sends `messages` to `model` as an Anthropic client.
-async fn messages_turn(h: &Harness, model: &str, messages: &[Value], stream: bool, private: bool) {
+/// Sends `messages` to `model` as an Anthropic client and returns the
+/// signatures the client got.
+async fn messages_turn(
+    h: &Harness,
+    model: &str,
+    messages: &[Value],
+    stream: bool,
+    private: bool,
+) -> Vec<String> {
     let headers: &[(&str, &str)] = if private {
         &[("x-pill-private", "1")]
     } else {
@@ -441,6 +460,21 @@ async fn messages_turn(h: &Harness, model: &str, messages: &[Value], stream: boo
     let body = json!({"model": model, "max_tokens": 4096, "stream": stream, "messages": messages});
     let (status, _, out) = h.post_with("/v1/messages", body, headers).await;
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&out));
+    let blocks: Vec<Value> = if stream {
+        frames(&out)
+            .into_iter()
+            .map(|(_, v)| v["delta"].clone())
+            .collect()
+    } else {
+        let whole: Value = serde_json::from_slice(&out).unwrap();
+        whole["content"].as_array().unwrap().clone()
+    };
+    blocks
+        .iter()
+        .filter_map(|b| b["signature"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn assistant(content: Value) -> Value {
@@ -640,14 +674,24 @@ fn restarted(h: &Harness, toml: &str) -> Harness {
 
 /// A Responses upstream that serves `reported` under any name it is asked for.
 async fn deployment(rec: &Recorder, reported: &'static str, blob: &'static str) -> String {
+    deployment_as(rec, move |_| (reported, blob)).await
+}
+
+/// [`deployment`], whose `n`th reply is `reply_as(n)`: the model it names and
+/// the blob it carries.
+async fn deployment_as(
+    rec: &Recorder,
+    reply_as: impl Fn(usize) -> (&'static str, &'static str) + Clone + Send + Sync + 'static,
+) -> String {
     let rec = rec.clone();
     spawn(Router::new().route(
         "/v1/responses",
         post(move |h: HeaderMap, b: Bytes| {
-            let rec = rec.clone();
+            let (rec, reply_as) = (rec.clone(), reply_as.clone());
             async move {
                 rec.record(&h, &b);
                 let stream = rec.last_body()["stream"] == true;
+                let (reported, blob) = reply_as(rec.count());
                 reply(rec.count(), reported, blob, &[], stream)
             }
         }),
@@ -700,6 +744,187 @@ async fn grok_behind_a_chosen_name_gets_its_reasoning_back() {
             }
         }
     }
+}
+
+/// A host serves Claude under a name of its own, and one reply from a GPT
+/// model (a gateway's fallback). That one costs the next request its
+/// reasoning; once the host's own name is back, so is everything else.
+#[tokio::test]
+async fn one_gpt_reply_does_not_make_a_claude_deployment_gpts() {
+    for stream in [false, true] {
+        for private in [false, true] {
+            for restart in [false, true] {
+                let what = format!("stream {stream} private {private} restart {restart}");
+                let rec = Recorder::default();
+                let host = anthropic_upstream_as(
+                    &rec,
+                    |n| if n == 2 { GPT } else { "smart" },
+                    |n| {
+                        json!([{"type": "thinking", "thinking": "",
+                            "signature": format!("sig-{n}")}, text("ok")])
+                    },
+                )
+                .await;
+                let toml = [
+                    provider("host", "anthropic_messages", &host, ""),
+                    route("smart", "host"),
+                ]
+                .concat();
+                let mut h = Harness::new(&toml);
+                let mut messages = vec![user("hi")];
+                let mut got = Vec::new();
+                for n in 1..=5 {
+                    if restart && n == 4 {
+                        h = restarted(&h, &toml);
+                    }
+                    let signatures = messages_turn(&h, "smart", &messages, stream, private).await;
+                    let sent = block_values(&rec.last_body(), "thinking", "signature");
+                    if n >= 4 {
+                        assert_eq!(sent, got, "{what} turn {n}");
+                    }
+                    if n != 2 {
+                        assert_eq!(signatures, [format!("sig-{n}")], "{what} turn {n}");
+                    }
+                    let mut content: Vec<_> = signatures
+                        .iter()
+                        .map(|s| json!({"type": "thinking", "thinking": "", "signature": s}))
+                        .collect();
+                    content.push(text("ok"));
+                    messages.extend([assistant(json!(content)), user("more")]);
+                    got.extend(signatures);
+                }
+                assert_eq!(got, ["sig-1", "sig-3", "sig-4", "sig-5"], "{what}");
+            }
+        }
+    }
+}
+
+/// The same on the Responses wire, with one reply from Grok: what GPT makes
+/// after it is GPT's, and never goes to a Grok model.
+#[tokio::test]
+async fn one_grok_reply_does_not_make_a_gpt_deployment_groks() {
+    for stream in [false, true] {
+        for private in [false, true] {
+            for restart in [false, true] {
+                let what = format!("stream {stream} private {private} restart {restart}");
+                let (host, grok) = (Recorder::default(), Recorder::default());
+                let a = deployment_as(&host, |n| match n {
+                    2 => (GROK, GROK_BLOB),
+                    _ => ("smart", GPT_BLOB),
+                })
+                .await;
+                let b = upstream(&grok, GROK_BLOB, &[]).await;
+                let toml = [
+                    provider("host", "openai_responses", &format!("{a}/v1"), ""),
+                    provider("xai", "openai_responses", &format!("{b}/v1"), ""),
+                    route("smart", "host"),
+                    route(GROK, "xai"),
+                ]
+                .concat();
+                let mut h = Harness::new(&toml);
+                let mut input = vec![user("hi")];
+                for _ in 0..3 {
+                    let output = turn(&h, "smart", &input, stream, private).await;
+                    input.extend(output);
+                    input.push(user("more"));
+                }
+                if restart {
+                    h = restarted(&h, &toml);
+                }
+                turn(&h, "smart", &input, stream, private).await;
+                let mut sent = blobs(&host.last_body());
+                if private && restart {
+                    // No record is left of the Grok one, so it goes back.
+                    sent.retain(|b| b.starts_with(GPT_BLOB));
+                }
+                assert_eq!(
+                    sent,
+                    [format!("{GPT_BLOB}1"), format!("{GPT_BLOB}3")],
+                    "{what}"
+                );
+                turn(&h, GROK, &input, stream, private).await;
+                assert_eq!(
+                    blobs(&grok.last_body()),
+                    [format!("{GROK_BLOB}2")],
+                    "{what}"
+                );
+            }
+        }
+    }
+}
+
+/// What a private request makes a host's name mean is not used for logged
+/// ones, nor written down.
+#[tokio::test]
+async fn a_private_reply_changes_nothing_for_logged_requests() {
+    let rec = Recorder::default();
+    let host = deployment_as(&rec, |n| match n {
+        2 => (GROK, GROK_BLOB),
+        _ => ("smart", GPT_BLOB),
+    })
+    .await;
+    let h = Harness::new(
+        &[
+            provider("host", "openai_responses", &format!("{host}/v1"), ""),
+            route("smart", "host"),
+        ]
+        .concat(),
+    );
+    let mut input = vec![user("hi")];
+    input.extend(turn(&h, "smart", &input, false, false).await);
+    input.push(user("more"));
+    turn(&h, "smart", &input, false, true).await;
+    turn(&h, "smart", &input, false, false).await;
+    assert_eq!(blobs(&rec.last_body()), [format!("{GPT_BLOB}1")]);
+}
+
+/// Private reasoning is known from memory alone, so the many blocks a long
+/// logged conversation replays must not push it out.
+#[test]
+fn replayed_logged_blobs_never_push_out_private_reasoning() {
+    let db = pill_router_core::storage::Database::open_in_memory().unwrap();
+    let (logged, private) = (SignatureNamespace::Captured, SignatureNamespace::Private);
+    let (grok, claude) = (
+        SignatureCapture::new(ModelFamily::Grok),
+        SignatureCapture::new(ModelFamily::Claude),
+    );
+    let blob = |n: usize| format!("{GROK_BLOB}{n}");
+    let before = ThoughtSignatureStore::new(8, Some(db.clone()));
+    for n in 0..50 {
+        grok.record_blob(&blob(n), logged, &before);
+    }
+
+    let store = ThoughtSignatureStore::new(8, Some(db));
+    let key = signature_key("private words");
+    store
+        .capture_family(private, ModelFamily::Claude, &key, "private-sig")
+        .unwrap();
+    claude.record_blob("private-blob", private, &store);
+    let items: Vec<_> = (0..50).map(|n| reasoning("rs", &[], &blob(n))).collect();
+    let mut body = json!({"input": items});
+    let sent = body.clone();
+    let to_grok = |body: &mut Value, ns| {
+        sanitize_passthrough_json(
+            body,
+            ApiDialect::OpenaiResponses,
+            ModelFamily::Grok,
+            GROK,
+            ns,
+            &store,
+        )
+    };
+    to_grok(&mut body, logged);
+    assert_eq!(body, sent);
+    for n in 50..100 {
+        grok.record_blob(&blob(n), logged, &store);
+    }
+
+    assert_eq!(
+        store.lookup(private, CLAUDE, &key).unwrap().as_deref(),
+        Some("private-sig")
+    );
+    let mut body = json!({"input": [reasoning("rs", &[], "private-blob")]});
+    assert_eq!(to_grok(&mut body, private), 1, "Claude's, by its record");
 }
 
 /// Two turns with the same words: what the client sent for each decides, not

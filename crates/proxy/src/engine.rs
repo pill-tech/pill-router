@@ -2394,9 +2394,13 @@ impl Target<'_> {
 
     /// [`Self::family`], by what its replies last reported when its id does
     /// not tell.
-    fn family_seen(&self, signatures: &ThoughtSignatureStore) -> pill_router_core::ModelFamily {
+    fn family_seen(
+        &self,
+        ns: SignatureNamespace,
+        signatures: &ThoughtSignatureStore,
+    ) -> pill_router_core::ModelFamily {
         self.report_key()
-            .and_then(|key| signatures.target_family(&key))
+            .and_then(|key| signatures.target_family(ns, &key))
             .unwrap_or_else(|| self.family())
     }
 }
@@ -3512,28 +3516,35 @@ pub fn estimate_cost_usd(
     (input * pricing.input_per_mtok + output * pricing.output_per_mtok) / 1_000_000.0
 }
 
-/// Family of the model a reply reports in its first event, if known.
+/// Family of the model a reply names in its first event: `Other` if it names
+/// one of no known family, `None` if it names none.
 fn reported_family(buffered: &[Chunk]) -> Option<pill_router_core::ModelFamily> {
     buffered
         .iter()
         .flat_map(|c| &c.events)
         .find_map(|e| match e {
-            StreamEvent::MessageStart { model: Some(m), .. } => {
-                let f = pill_router_core::ModelFamily::classify(m);
-                (f != pill_router_core::ModelFamily::Other).then_some(f)
+            StreamEvent::MessageStart { model: Some(m), .. } if !m.trim().is_empty() => {
+                Some(pill_router_core::ModelFamily::classify(m))
             }
             _ => None,
         })
 }
 
-/// Family that produced a committed response: the target's
-/// ([`Target::family_seen`]), refined by the model the upstream reported.
+/// Family that produced a committed response, by the family it `reported`
+/// ([`reported_family`]), else by what is known of the target. A name of no
+/// known family is the target's own, so what an earlier reply reported no
+/// longer counts.
 fn committed_family(
     t: &Target<'_>,
-    buffered: &[Chunk],
+    reported: Option<pill_router_core::ModelFamily>,
+    ns: SignatureNamespace,
     signatures: &ThoughtSignatureStore,
 ) -> pill_router_core::ModelFamily {
-    reported_family(buffered).unwrap_or_else(|| t.family_seen(signatures))
+    match reported {
+        Some(pill_router_core::ModelFamily::Other) => t.family(),
+        Some(f) => f,
+        None => t.family_seen(ns, signatures),
+    }
 }
 
 /// HTTP status for an error that surfaced inside an upstream stream.
@@ -5340,9 +5351,10 @@ impl<'a> Engine<'a> {
             harness: self.harness_attempt,
             settled: false,
         };
-        let producer = committed_family(t, &buffered, &state.signatures);
+        let reported = reported_family(&buffered);
+        let producer = committed_family(t, reported, self.ctx.ns(), &state.signatures);
         if let Some(key) = t.report_key()
-            && let Some(f) = reported_family(&buffered)
+            && let Some(f) = reported
         {
             state.signatures.note_target(self.ctx.ns(), &key, f);
         }
@@ -5852,7 +5864,12 @@ impl<'a> Engine<'a> {
                             info.upstream_request_id = request_id;
                             self.log_budget_stop(t, &info, "upstream");
                         }
-                        let producer = committed_family(t, &buffered, &self.state.signatures);
+                        let producer = committed_family(
+                            t,
+                            reported_family(&buffered),
+                            self.ctx.ns(),
+                            &self.state.signatures,
+                        );
                         let mode =
                             self.mode_for(dialect, source.body_kind(), passthrough_body, producer);
                         Ok(self
@@ -6018,7 +6035,7 @@ impl<'a> Engine<'a> {
             .upstream_body(
                 p.dialect,
                 &upstream_model,
-                target.family_seen(&self.state.signatures),
+                target.family_seen(self.ctx.ns(), &self.state.signatures),
                 passthrough,
                 p.transforms.inline_remote_images && !search,
                 extras,
