@@ -622,8 +622,9 @@ function TestRoute({ model, accounts, providers }: { model: string | null; accou
     setError(null)
   }, [model])
   const name = (k: string) => targetName(k, accounts, providers)
+  const providerOf = (k: string) => (k.startsWith("acct:") ? accounts.find((a) => a.id === k.slice(5))?.provider : undefined)
   /** Why a target was skipped: an API's $0-cap skip reads Paused. */
-  const skipOf = (k: string, code: string) => capSkip(k.startsWith("api:") ? providers.find((p) => p.id === k.slice(4)) : undefined, code)
+  const skipOf = (k: string, code: string) => capSkip(k.startsWith("api:") ? providers.find((p) => p.id === k.slice(4)) : undefined, code, providerOf(k))
   const asked = target.trim()
   const aff = report?.affinity
   const skips = report ? routeSkips(report) : []
@@ -725,7 +726,7 @@ function TestRoute({ model, accounts, providers }: { model: string | null; accou
                       ? `Waits ${Math.round(aff.wait_ms / 100) / 10}s for ${name(aff.target)} to keep its cache`
                       : aff.decision === "cold_rotation"
                         ? `Moves from ${name(aff.from)} to ${name(aff.to)} (cache gone cold)`
-                        : `Moved off ${name(aff.from)}: ${skipReason(aff.reason)}`}
+                        : `Moved off ${name(aff.from)}: ${skipReason(aff.reason, providerOf(aff.from))}`}
             </dd>
             {skips.length > 0 ? (
               <>

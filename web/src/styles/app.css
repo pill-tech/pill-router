@@ -2674,6 +2674,32 @@ pre.snippet {
   .dlg-actions > .btn {
     flex: 1 1 auto;
   }
+  /* The link gets the full width, its buttons the row below. */
+  .code-url {
+    flex-wrap: wrap;
+  }
+  .code-url > span {
+    flex-basis: 100%;
+  }
+  .code-url > .btn {
+    flex: 1 1 0;
+  }
+  /* A picker too long for one row: separate pills, as the wrap-safe filters, flush with its label. */
+  [data-slot="segmented-control"].seg-wrap {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 0;
+    border-radius: 0;
+    background: none;
+  }
+  [data-slot="segmented-control"].seg-wrap [data-slot="segmented-control-item"] {
+    border: 1px solid var(--ctrl-edge);
+  }
+  [data-slot="segmented-control"].seg-wrap [data-slot="segmented-control-item"][data-checked] {
+    border-color: var(--inv);
+    background: var(--inv);
+    color: var(--oninv);
+  }
   .dlg-actions .push {
     margin-left: 0;
   }

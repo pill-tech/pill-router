@@ -53,6 +53,32 @@ export const STATE_WORD: Record<AccountState, string> = {
   disabled: "Disabled",
 }
 
+/** The long window a plan is metered by. */
+export type PlanWindow = "week" | "month"
+
+/**
+ * Grok meters a plan by the week or by the month, never both. The router's snapshot has no month of its own, so a
+ * Grok account with quota and no week is a monthly one. Every other provider's long window is a week.
+ */
+export function planWindow(a: Pick<AccountCapacity, "provider" | "quota_known" | "week_left_pct">): PlanWindow {
+  return a.provider === "grok" && a.quota_known && a.week_left_pct == null ? "month" : "week"
+}
+
+/** What several accounts' long windows are called together: `Week`, `Month`, or `Quota` when they hold both. */
+export function windowWord(accounts: AccountCapacity[]): string {
+  const held = new Set(accounts.filter((a) => a.enabled && hasFigures(a)).map(planWindow))
+  return held.size > 1 ? "Quota" : held.has("month") ? "Month" : "Week"
+}
+
+/**
+ * A monthly account with what its month still holds, read from its own window. The snapshot only says what is usable
+ * now, so without this a resting, locked or signed-out account would read as spent.
+ */
+export function withMonth(c: AccountCapacity, a: Pick<Account, "buckets"> | undefined, now: number): AccountCapacity {
+  const left = planWindow(c) === "month" ? readBucket(a?.buckets.find((b) => b.key === "spend_cap"), now).left : null
+  return left == null ? c : { ...c, week_left_pct: round1(left), trapped_week_pct: c.enabled ? round1(Math.max(0, left - c.usable_now_pct)) : 0 }
+}
+
 export const glyphOf = (s: AccountState): Glyph => TONE_GLYPH[STATE_TONE[s]]
 
 /** States a gate holds an account in: they win over the operator's priority. */
@@ -966,7 +992,7 @@ export function wallSections(accounts: AccountCapacity[], now: number): WallSect
               .map((a) => a.unlock_at)
               .filter((t): t is string => !!t && Date.parse(t) > now)
               .sort()[0] ?? null)
-      return { key, title: WALL_TITLE[key], accounts: list, soonest: soon, open: false }
+      return { key, title: key === "spent" ? `${windowWord(list)} spent` : WALL_TITLE[key], accounts: list, soonest: soon, open: false }
     })
     .filter((s) => s.accounts.length > 0)
 }

@@ -284,10 +284,10 @@ function codeDetail(code: string, prefix: string): string | null {
  * account reports no window for at all (`claude_gpt` on a Google Workspace
  * Antigravity plan).
  */
-function ineligibleLabel(detail: string): string {
+function ineligibleLabel(detail: string, provider?: Provider): string {
   // A plan without flagship Gemini lacks Gemini, in the words the plans use.
   if (detail.toLowerCase() === "gemini_argon") return "Gemini"
-  const label = bucketLabel(detail)
+  const label = bucketLabel(detail, provider)
   return label === detail && !detail.includes(":") ? scopeName(detail) : label
 }
 
@@ -383,13 +383,14 @@ export function pausedTitle(p: Pick<CapFields, "daily_cap_usd" | "monthly_cap_us
  * text, even when the other cap is the one that tripped. So does a router lock from before the pause (`LOCKED*`), as
  * the router's `route_preview` reads it. Any other skip, a reached non-zero cap or a disabled API keeps `skipReason`.
  */
-export function capSkip(p: CapFields | undefined, code: string): { text: string; title?: string; paused: boolean } {
+export function capSkip(p: CapFields | undefined, code: string, provider?: Provider): { text: string; title?: string; paused: boolean } {
   const held = SPEND_CAP_SKIPS.has(code) || code.startsWith("LOCKED")
   const title = p?.enabled && held ? pausedTitle(p) : undefined
-  return title ? { text: "Paused", title, paused: true } : { text: skipReason(code), paused: false }
+  return title ? { text: "Paused", title, paused: true } : { text: skipReason(code, provider), paused: false }
 }
 
-export function skipReason(code: string): string {
+/** A skip code in plain words. `provider` is the skipped account's: it names its windows (a Grok `spend_cap` is its month). */
+export function skipReason(code: string, provider?: Provider): string {
   // Lock details can hold raw upstream bodies: never shown here.
   // An account the router found broken: `BROKEN:NEVER_SERVED` -> `Broken · Never served`.
   const broken = codeDetail(code, "BROKEN")
@@ -399,9 +400,9 @@ export function skipReason(code: string): string {
   if (codeDetail(code, "LOCKED:Hard") !== null) return "Out of quota"
   if (codeDetail(code, "LOCKED:Transient") !== null) return "Cooling down"
   const exhausted = codeDetail(code, "EXHAUSTED")
-  if (exhausted !== null) return exhausted ? `Out of quota (${bucketLabel(exhausted)})` : "Out of quota"
+  if (exhausted !== null) return exhausted ? `Out of quota (${bucketLabel(exhausted, provider)})` : "Out of quota"
   const ineligible = codeDetail(code, "INELIGIBLE")
-  if (ineligible !== null) return ineligible ? `Not eligible (${ineligibleLabel(ineligible)})` : "Not eligible"
+  if (ineligible !== null) return ineligible ? `Not eligible (${ineligibleLabel(ineligible, provider)})` : "Not eligible"
   const map: Record<string, string> = {
     DISABLED: "Disabled",
     BREAKER_OPEN: "Breaker open",

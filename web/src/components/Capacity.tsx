@@ -13,6 +13,7 @@ import {
   isResting,
   isStale,
   laneSegments,
+  planWindow,
   poolQuotaKnown,
   poolSegments,
   priorityTag,
@@ -22,7 +23,10 @@ import {
   shortFill,
   wallSections,
   weekFill,
+  windowWord,
+  withMonth,
   type BarFill,
+  type PlanWindow,
 } from "../lib/capacity"
 import { HEALTH_STATE_WORD, ago, clock, healthLabel, pct, plural, providerName, when } from "../lib/format"
 import { Icon } from "./Icon"
@@ -77,7 +81,7 @@ export function PoolStrips({ accounts, provider, activeGroup, group }: { account
         </div>
       )}
       <div className="pool-row">
-        <span className="pool-k">Week</span>
+        <span className="pool-k">{windowWord(segs.map((s) => s.account))}</span>
         {strip("week")}
       </div>
     </div>
@@ -163,7 +167,7 @@ export function TeamPools({ pools, now }: { pools: readonly EstimatedPool[] | nu
  * The state word of an account. An excluded account reads `⊘ Excluded` and a resting one `⊘ Resting`, both in the
  * muted ink, never Signal (the health chip carries why it is excluded).
  */
-export function StateMark({ state, low, resting, excluded }: { state: AccountState; low?: boolean; resting?: boolean; excluded?: boolean }) {
+export function StateMark({ state, low, resting, excluded, win }: { state: AccountState; low?: boolean; resting?: boolean; excluded?: boolean; win?: PlanWindow }) {
   if (excluded)
     return (
       <span className="st st-rest">
@@ -188,7 +192,7 @@ export function StateMark({ state, low, resting, excluded }: { state: AccountSta
       <span className="st-g" aria-hidden="true">
         {glyphOf(state)}
       </span>
-      {STATE_WORD[state]}
+      {win === "month" && tone === "spent" ? "Month spent" : STATE_WORD[state]}
       {low && state === "ready" ? <span className="st-q">Low</span> : null}
     </span>
   )
@@ -235,7 +239,9 @@ export interface AccountRowProps {
 /** One account as a flat 4-column ledger row: who, twin bars, state, one action. */
 export function AccountRow({ cap: raw, account, now, isNext, onOpen, action, shortHours }: AccountRowProps) {
   // Excluded by account health whichever of the capacity and the account says so: nothing usable, never Ready.
-  const cap = healthCap(raw, account)
+  const held = healthCap(raw, account)
+  const win = planWindow(held)
+  const cap = withMonth(held, account, now)
   const name = account ? account.label || account.id : cap.label || cap.account_id
   const short = shortFill(cap)
   const week = weekFill(cap)
@@ -272,13 +278,13 @@ export function AccountRow({ cap: raw, account, now, isNext, onOpen, action, sho
           </span>
         ) : null}
         <span className="a-bar">
-          <span className="a-k">Week</span>
-          <CapBar fill={week} size="week" label={hasFigures(cap) ? fillLabel(`${name} week${cap.quota_estimated ? " (estimated)" : ""}`, week) : `${name} week: ${cap.updated_at ? "quota not reported" : "not checked yet"}`} />
+          <span className="a-k">{win === "month" ? "Month" : "Week"}</span>
+          <CapBar fill={week} size="week" label={hasFigures(cap) ? fillLabel(`${name} ${win}${cap.quota_estimated ? " (estimated)" : ""}`, week) : `${name} week: ${cap.updated_at ? "quota not reported" : "not checked yet"}`} />
           <span className="a-v num">{!hasFigures(cap) ? "—" : cap.week_left_pct == null ? pct(cap.usable_now_pct) : pct(cap.week_left_pct)}</span>
         </span>
       </div>
       <div className="a-st">
-        <StateMark state={cap.state} low={cap.low} resting={resting} excluded={excluded} />
+        <StateMark state={cap.state} low={cap.low} resting={resting} excluded={excluded} win={win} />
         {back && tone !== "ready" && !resting && !excluded ? <span className="a-sub num">back {back}</span> : null}
         {split ? <span className="a-sub">{split}</span> : null}
         {!hasFigures(cap) && (tone !== "blocked" || (cap.state === "locked" && !!cap.updated_at)) ? <span className="a-sub">{cap.updated_at ? "Quota not reported" : "Not checked yet"}</span> : null}
@@ -481,7 +487,7 @@ export function ProviderHead({
           </dd>
         </div>
         <div>
-          <dt>Week left</dt>
+          <dt>{windowWord(accounts)} left</dt>
           <dd>
             {known ? pct(cap.week_left_pct) : "—"}
             {est}

@@ -130,6 +130,7 @@ export function Seg<T extends string>({
   items,
   onChange,
   size,
+  wrap,
   disabled,
 }: {
   label: string
@@ -137,12 +138,14 @@ export function Seg<T extends string>({
   items: SegItem<T>[]
   onChange: (v: T) => void
   size?: "sm"
+  /** On a phone, separate pills that wrap: for more or longer names than one row holds. */
+  wrap?: boolean
   disabled?: boolean
 }) {
   return (
     <SegmentedControl
       aria-label={label}
-      className={size}
+      className={[size, wrap ? "seg-wrap" : ""].filter(Boolean).join(" ") || undefined}
       value={value}
       disabled={disabled}
       onValueChange={(v) => {

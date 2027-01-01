@@ -12,13 +12,14 @@ import type {
   ModelQuotaLock,
   PlanDetails,
   ProbeResult,
+  Provider,
   QuotaBucket,
   RoutingPriority,
   UsageResponse,
   UsageSeries,
   UsageTotals,
 } from "../api/types"
-import { PLAN_NOT_INCLUDED, PRIORITY_WORD, healthCap, isExcluded, isResting, isStale, servesNothing, shortFill, weekFill, type BarFill } from "../lib/capacity"
+import { PLAN_NOT_INCLUDED, PRIORITY_WORD, healthCap, isExcluded, isResting, isStale, planWindow, servesNothing, shortFill, weekFill, type BarFill } from "../lib/capacity"
 import {
   HEALTH_STATE_WORD,
   ago,
@@ -67,10 +68,10 @@ export function bucketFill(b: QuotaBucket, cap: AccountCapacity | undefined, now
 }
 
 /** A last error in plain words: bare router codes are translated, anything else is shown as sent. */
-export function plainError(msg: string): string {
+export function plainError(msg: string, provider?: Provider): string {
   const m = msg.trim()
   if (m === "VALIDATION_REQUIRED") return "Needs verification with the provider"
-  if (/^[A-Z_]+(:[A-Za-z0-9_:.-]+)?$/.test(m)) return skipReason(m)
+  if (/^[A-Z_]+(:[A-Za-z0-9_:.-]+)?$/.test(m)) return skipReason(m, provider)
   return m
 }
 
@@ -446,7 +447,7 @@ export function AccountDrawer({
             </div>
             {cap ? (
               <div className="drw-state">
-                <StateMark state={cap.state} low={cap.low} resting={isResting(cap)} excluded={isExcluded(cap)} />
+                <StateMark state={cap.state} low={cap.low} resting={isResting(cap)} excluded={isExcluded(cap)} win={planWindow(cap)} />
                 {cap.unlock_at && Date.parse(cap.unlock_at) > now && !servesNothing(cap) ? <span className="mu num">back in {until(cap.unlock_at, now)}</span> : null}
               </div>
             ) : null}
@@ -479,7 +480,7 @@ export function AccountDrawer({
                       <span className="v num">{pct(left)} left</span>
                       <CapBar fill={f} size={kind.endsWith("five_hour") ? "now" : "week"} label={`${lbl}: ${pct(f.solid)} usable now`} />
                       <span className="sub num">
-                        {b.eligible === false ? (b.ineligible_reason && b.ineligible_reason !== "VALIDATION_REQUIRED" ? skipReason(b.ineligible_reason) : "Needs verification") : b.resets_at ? `resets in ${until(b.resets_at, now)}` : "no reset date"}
+                        {b.eligible === false ? (b.ineligible_reason && b.ineligible_reason !== "VALIDATION_REQUIRED" ? skipReason(b.ineligible_reason, a.provider) : "Needs verification") : b.resets_at ? `resets in ${until(b.resets_at, now)}` : "no reset date"}
                       </span>
                     </div>
                   )
@@ -527,7 +528,7 @@ export function AccountDrawer({
               {a.last_error ? (
                 <div>
                   <dt>Last error</dt>
-                  <dd className="err-txt">{plainError(a.last_error)}</dd>
+                  <dd className="err-txt">{plainError(a.last_error, a.provider)}</dd>
                 </div>
               ) : null}
             </dl>

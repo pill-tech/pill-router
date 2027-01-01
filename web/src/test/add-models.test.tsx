@@ -123,6 +123,9 @@ describe("the provider menu", () => {
   test("a subscription is named by its plan only when every enabled account has the same one", () => {
     expect(subscriptionName("codex", [acct("a", "codex", "plus"), acct("b", "codex", "plus")])).toBe("ChatGPT Plus")
     expect(subscriptionName("claude_code", [acct("a", "claude_code", "max_20x")])).toBe("Claude Max 20x")
+    // A plan that names its brand isn't named twice.
+    expect(subscriptionName("grok", [acct("a", "grok", "SuperGrok")])).toBe("SuperGrok")
+    expect(subscriptionName("grok", [acct("a", "grok", "premium_plus")])).toBe("Grok Premium plus")
     expect(subscriptionName("codex", [acct("a", "codex", "plus"), acct("b", "codex", "pro")])).toBe("ChatGPT subscription")
     expect(subscriptionName("claude_code", [acct("a", "claude_code", "")])).toBe("Claude subscription")
     expect(subscriptionName("codex", [acct("a", "codex", "free", { plan_tier_pending: true })])).toBe("ChatGPT subscription")
@@ -2048,7 +2051,7 @@ describe("on Routes", () => {
     const dlg = await openAdd()
     await user.click(btn(dlg, /^Provider/))
     const items = within(await screen.findByRole("menu")).getAllByRole("menuitemradio").map((x) => x.textContent)
-    expect(items.slice(0, 6)).toEqual(["Claude Max 20xPlan", "ChatGPT ProPlan", "Antigravity subscriptionPlan", "Muse StandardPlan", "Grok SuperGrokPlan", "Anthropic APIAPI"])
+    expect(items.slice(0, 6)).toEqual(["Claude Max 20xPlan", "ChatGPT ProPlan", "Antigravity subscriptionPlan", "Muse StandardPlan", "SuperGrokPlan", "Anthropic APIAPI"])
   })
 
   test("?api= shows only that API's routes, with a filter that clears; picking a route keeps it", async () => {

@@ -37,12 +37,13 @@ export const sourceKey = (kind: DiscoveredSourceKind, id: string) => `${kind}:${
 /** What each subscription is sold as. */
 const BRAND: Record<Provider, string> = { claude_code: "Claude", codex: "ChatGPT", antigravity: "Antigravity", muse: "Muse", grok: "Grok" }
 
-/** `ChatGPT Plus` when every enabled account has that plan, else `ChatGPT subscription`. */
+/** `ChatGPT Plus` when every enabled account has that plan (`SuperGrok` names its brand itself), else `ChatGPT subscription`. */
 export function subscriptionName(provider: Provider, accounts: readonly Account[]): string {
   const brand = Object.hasOwn(BRAND, provider) ? BRAND[provider] : (providerName[provider] ?? provider)
   const plans = new Set(accounts.map((a) => (planName(a.plan_tier, a.plan_tier_pending === true) === "Pending" ? "" : planName(a.plan_tier))))
   const [plan] = plans
-  return plans.size === 1 && plan && plan.toLowerCase() !== "unknown" ? `${brand} ${plan}` : `${brand} subscription`
+  if (plans.size !== 1 || !plan || plan.toLowerCase() === "unknown") return `${brand} subscription`
+  return plan.toLowerCase().includes(brand.toLowerCase()) ? plan : `${brand} ${plan}`
 }
 
 /** Where models can be added from: subscriptions with an enabled account, then enabled custom APIs. */
