@@ -605,6 +605,7 @@ target = { kind = "subscription_pool", provider = "antigravity", harness_model =
             default_effort: None,
             speeds: Vec::new(),
             default_speed: None,
+            context_window: None,
             first_seen_at: at,
             last_seen_at: at,
         }

@@ -180,6 +180,10 @@ pub struct DiscoveredModel {
     /// speed); always one of `speeds` when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_speed: Option<String>,
+    /// Context window the source advertises for this model, in tokens
+    /// (`None`: it named none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
     pub first_seen_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
 }
@@ -197,6 +201,9 @@ pub struct DiscoveredEntry {
     pub speeds: Vec<SpeedTier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_speed: Option<String>,
+    /// Context window in tokens (see [`DiscoveredModel::context_window`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
 }
 
 impl DiscoveredEntry {
@@ -230,10 +237,17 @@ impl DiscoveredEntry {
             default_effort,
             speeds,
             default_speed,
+            context_window: self.context_window.filter(|w| context_window_ok(*w)),
             first_seen_at: now,
             last_seen_at: now,
         }
     }
+}
+
+/// Whether a context window a provider lists is one a route may carry
+/// (1 to [`crate::config::MAX_CONTEXT_WINDOW`] tokens).
+fn context_window_ok(tokens: u64) -> bool {
+    (1..=crate::config::MAX_CONTEXT_WINDOW).contains(&tokens)
 }
 
 /// Longest display name kept from a provider listing, in characters.
@@ -304,7 +318,8 @@ pub fn passive_model_id_ok(provider: SubscriptionProvider, id: &str) -> bool {
             .is_some_and(|p| p.eq_ignore_ascii_case(b"claude-")),
         SubscriptionProvider::Codex
         | SubscriptionProvider::Antigravity
-        | SubscriptionProvider::Muse => true,
+        | SubscriptionProvider::Muse
+        | SubscriptionProvider::Grok => true,
     }
 }
 
@@ -721,6 +736,10 @@ pub const BUILTIN_WILDCARDS: &[BuiltinWildcard] = &[
         pattern: "muse-*",
         provider: SubscriptionProvider::Muse,
     },
+    BuiltinWildcard {
+        pattern: "grok-*",
+        provider: SubscriptionProvider::Grok,
+    },
 ];
 
 impl BuiltinWildcard {
@@ -885,6 +904,9 @@ impl ModelCatalog {
                     if keep_efforts && m.speeds.is_empty() {
                         m.speeds = old.speeds.clone();
                         m.default_speed = old.default_speed.clone();
+                    }
+                    if keep_efforts {
+                        m.context_window = m.context_window.or(old.context_window);
                     }
                 }
                 ids.insert(m.model_id.clone());
@@ -1362,6 +1384,32 @@ impl ModelCatalog {
         (efforts, default_effort)
     }
 
+    /// The smallest context window the subscription accounts `accounts` list
+    /// for `model` (the id their harness is asked for), from fresh rows.
+    /// `None`: none of them names one.
+    pub fn discovered_context_window(
+        &self,
+        cfg: &RouterConfig,
+        accounts: &[&str],
+        model: &str,
+        now: DateTime<Utc>,
+    ) -> Option<u64> {
+        if !cfg.catalog.enabled {
+            return None;
+        }
+        let cutoff = stale_cutoff(cfg, now);
+        let g = self.discovered.read();
+        merged_rows(g.get(model)?, cutoff)
+            .into_iter()
+            .filter(|r| {
+                r.source_kind == DiscoveredSourceKind::Subscription
+                    && accounts.contains(&r.source_id.as_str())
+                    && subscription_row_serves(cfg, r)
+            })
+            .filter_map(|r| r.context_window)
+            .min()
+    }
+
     /// The speed tiers subscription account `account_id` advertises for a
     /// model listed under any of `ids` (the route id, as the account is sent
     /// it): the first fresh row of that account, in `ids` order, that lists
@@ -1420,6 +1468,7 @@ impl ModelCatalog {
                 e.image_generation |= r.image_generation;
                 e.display_name = e.display_name.take().or(r.display_name);
                 e.default_effort = e.default_effort.take().or(r.default_effort);
+                e.context_window = smaller(e.context_window, r.context_window);
                 e.efforts.extend(r.efforts);
             }
             if let Some((mut e, seen)) = merged {
@@ -1462,7 +1511,7 @@ fn entry_rows(
 /// One model's fresh rows, one per source. Where a source has both a poll
 /// row and a passive row, the poll row wins: the passive row only fills
 /// what the poll left empty (efforts with their default, speeds with
-/// theirs, a display name),
+/// theirs, a display name, a context window),
 /// and keeps the source fresh while the poll row has gone stale.
 fn merged_rows(
     rows: &BTreeMap<SourceKey, DiscoveredModel>,
@@ -1485,6 +1534,7 @@ fn merged_rows(
                 if m.display_name.is_none() {
                     m.display_name = r.display_name.clone();
                 }
+                m.context_window = m.context_window.or(r.context_window);
                 m.first_seen_at = m.first_seen_at.min(r.first_seen_at);
                 m.last_seen_at = m.last_seen_at.max(r.last_seen_at);
             }
@@ -1620,6 +1670,11 @@ fn custom_wildcard_route(w: &WildcardRoute, model: &str) -> ResolvedRoute {
     }
 }
 
+/// The smaller of two known context windows: what every source can take.
+fn smaller(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    a.into_iter().chain(b).min()
+}
+
 /// The route discovered rows synthesize for `model`, or `None` when no
 /// active row from an enabled source may serve it, or the name was removed
 /// from the shared list (`catalog.removed_models`).
@@ -1638,6 +1693,7 @@ fn discovered_route(
     // Subscription accounts first: their discovery wins outright.
     let mut by_provider: BTreeMap<SubscriptionProvider, Vec<String>> = BTreeMap::new();
     let mut sub_image = false;
+    let mut sub_window = None;
     for r in active
         .iter()
         .filter(|r| r.source_kind == DiscoveredSourceKind::Subscription)
@@ -1654,6 +1710,7 @@ fn discovered_route(
                 .or_default()
                 .push(a.id.clone());
             sub_image |= r.image_generation;
+            sub_window = smaller(sub_window, r.context_window);
         }
     }
     if !by_provider.is_empty() {
@@ -1681,7 +1738,7 @@ fn discovered_route(
                 model: model.to_string(),
                 aliases: Vec::new(),
                 display_name: None,
-                context_window: None,
+                context_window: sub_window,
                 image_generation: sub_image,
                 efforts: Vec::new(),
                 default_effort: None,
@@ -1889,6 +1946,7 @@ mod tests {
             default_effort: None,
             speeds: Vec::new(),
             default_speed: None,
+            context_window: None,
             first_seen_at: at,
             last_seen_at: at,
         }

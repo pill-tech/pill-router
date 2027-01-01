@@ -315,42 +315,44 @@ pub fn assert_no_secrets(s: &str) {
 /// this test executable in both the classic and the split build-dir layouts.
 /// Built on demand when this test binary runs without the rest of the workspace.
 pub fn mock_bin() -> String {
-    use std::path::PathBuf;
     use std::sync::OnceLock;
     static BIN: OnceLock<String> = OnceLock::new();
-    BIN.get_or_init(|| {
-        let name = format!("mock-acp-harness{}", std::env::consts::EXE_SUFFIX);
-        let find = || {
-            let exe = std::env::current_exe().unwrap();
-            let mut roots: Vec<PathBuf> = exe.ancestors().map(PathBuf::from).collect();
-            if let Ok(t) = std::env::var("CARGO_TARGET_DIR") {
-                roots.push(PathBuf::from(t).join("debug"));
-            }
-            roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug"));
-            roots
-                .into_iter()
-                .map(|d| d.join(&name))
-                .find(|p| p.is_file())
-        };
-        if let Some(p) = find() {
-            return p.display().to_string();
+    BIN.get_or_init(|| acp_bin("mock-acp-harness")).clone()
+}
+
+/// [`mock_bin`] for the stand-in for the Grok CLI.
+pub fn mock_grok_bin() -> String {
+    use std::sync::OnceLock;
+    static BIN: OnceLock<String> = OnceLock::new();
+    BIN.get_or_init(|| acp_bin("mock-grok")).clone()
+}
+
+fn acp_bin(bin: &str) -> String {
+    use std::path::PathBuf;
+    let name = format!("{bin}{}", std::env::consts::EXE_SUFFIX);
+    let find = || {
+        let exe = std::env::current_exe().unwrap();
+        let mut roots: Vec<PathBuf> = exe.ancestors().map(PathBuf::from).collect();
+        if let Ok(t) = std::env::var("CARGO_TARGET_DIR") {
+            roots.push(PathBuf::from(t).join("debug"));
         }
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let status = std::process::Command::new(cargo)
-            .args([
-                "build",
-                "-p",
-                "pill-router-acp",
-                "--bin",
-                "mock-acp-harness",
-            ])
-            .status()
-            .expect("build mock harness");
-        assert!(status.success(), "building mock-acp-harness failed");
-        find()
-            .expect("mock-acp-harness not found after building it")
-            .display()
-            .to_string()
-    })
-    .clone()
+        roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug"));
+        roots
+            .into_iter()
+            .map(|d| d.join(&name))
+            .find(|p| p.is_file())
+    };
+    if let Some(p) = find() {
+        return p.display().to_string();
+    }
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let status = std::process::Command::new(cargo)
+        .args(["build", "-p", "pill-router-acp", "--bin", bin])
+        .status()
+        .expect("build a mock harness");
+    assert!(status.success(), "building {bin} failed");
+    find()
+        .unwrap_or_else(|| panic!("{bin} not found after building it"))
+        .display()
+        .to_string()
 }

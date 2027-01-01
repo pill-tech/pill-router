@@ -2917,6 +2917,7 @@ fn discovered_on(account: &str, model: &str) -> pill_router_core::catalog::Disco
         default_effort: None,
         speeds: Vec::new(),
         default_speed: None,
+        context_window: None,
         first_seen_at: Utc::now(),
         last_seen_at: Utc::now(),
     }

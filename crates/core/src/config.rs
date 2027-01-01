@@ -637,13 +637,13 @@ impl SigninConfig {
         self.claude_code.is_none() && self.codex.is_none() && self.antigravity.is_none()
     }
 
-    /// Overrides for an OAuth provider (`None` for Muse or when unset).
+    /// Overrides for an OAuth provider (`None` for Muse and Grok, or when unset).
     pub fn provider(&self, provider: SubscriptionProvider) -> Option<&SigninProviderConfig> {
         match provider {
             SubscriptionProvider::ClaudeCode => self.claude_code.as_ref(),
             SubscriptionProvider::Codex => self.codex.as_ref(),
             SubscriptionProvider::Antigravity => self.antigravity.as_ref(),
-            SubscriptionProvider::Muse => None,
+            SubscriptionProvider::Muse | SubscriptionProvider::Grok => None,
         }
     }
 
@@ -2416,7 +2416,7 @@ mod tests {
 
     #[test]
     fn rejects_http_oauth_on_acp_only_providers() {
-        for p in ["antigravity", "muse"] {
+        for p in ["antigravity", "muse", "grok"] {
             let text = format!(
                 "[[accounts]]\nid = \"x\"\nprovider = \"{p}\"\nhttp_oauth_enabled = true\n"
             );
@@ -3268,6 +3268,10 @@ mod tests {
         assert_eq!(b.args, P::Antigravity.default_harness_args());
         let b = resolve_harness_binary(P::Muse, None, none, None);
         assert_eq!((b.path.as_str(), b.args), ("muse", vec!["acp".to_string()]));
+        let env = |k: &str| (k == "GROK_EXECUTABLE").then(|| "/opt/grok".to_string());
+        let b = resolve_harness_binary(P::Grok, None, env, Some(&path));
+        assert_eq!(b.path, "/opt/grok");
+        assert_eq!(b.args, P::Grok.default_harness_args());
     }
 
     #[test]

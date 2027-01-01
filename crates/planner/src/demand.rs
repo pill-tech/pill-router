@@ -154,8 +154,7 @@ fn infer_provider(
             SubscriptionProvider::Antigravity,
         ],
         ModelFamily::Gemini => &[SubscriptionProvider::Antigravity],
-        // No subscription serves Grok models.
-        ModelFamily::Grok => &[],
+        ModelFamily::Grok => &[SubscriptionProvider::Grok],
         ModelFamily::Other => &[SubscriptionProvider::Muse],
     };
     candidates.iter().copied().find(|p| available.contains(p))
@@ -813,14 +812,24 @@ mod tests {
         );
     }
 
-    /// Grok traffic on an API key is no subscription's demand; a model of no
-    /// known family still counts as Muse's.
+    /// Grok traffic on an API key counts as a Grok subscription's demand where
+    /// there is one, and as nobody's otherwise; a model of no known family
+    /// still counts as Muse's.
     #[test]
-    fn grok_api_usage_is_no_subscription_demand() {
+    fn grok_api_usage_is_demand_on_a_grok_subscription_alone() {
         let accounts = [acct("mu", SubscriptionProvider::Muse)];
         let c = StreamClassifier::new(&accounts, &[]);
         assert_eq!(c.classify("grok-4.7", "api:xai"), None);
         assert_eq!(c.classify("x-ai/grok-5-beta", "api:xai"), None);
+        let both = [
+            acct("mu", SubscriptionProvider::Muse),
+            acct("gk", SubscriptionProvider::Grok),
+        ];
+        let with_grok = StreamClassifier::new(&both, &[]);
+        for model in ["grok-4.7", "x-ai/grok-5-beta"] {
+            let stream = with_grok.classify(model, "api:xai").unwrap();
+            assert_eq!(stream.provider, SubscriptionProvider::Grok, "{model}");
+        }
         assert_eq!(
             c.classify("muse-1", "api:x").unwrap().provider,
             SubscriptionProvider::Muse

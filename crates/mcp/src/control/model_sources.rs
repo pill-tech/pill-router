@@ -71,6 +71,7 @@ struct SourceModel {
     image_generation: bool,
     efforts: Vec<String>,
     default_effort: Option<String>,
+    context_window: Option<u64>,
     /// The source's own list has it.
     listed: bool,
 }
@@ -83,6 +84,7 @@ impl SourceModel {
             image_generation: looks_like_image_model(id),
             efforts: Vec::new(),
             default_effort: None,
+            context_window: None,
             listed: false,
         }
     }
@@ -94,6 +96,7 @@ impl SourceModel {
             image_generation: m.image_generation,
             efforts: m.efforts,
             default_effort: m.default_effort,
+            context_window: None,
             listed: true,
         }
     }
@@ -105,6 +108,7 @@ impl SourceModel {
             image_generation: e.image_generation,
             efforts: e.efforts,
             default_effort: e.default_effort,
+            context_window: e.context_window,
             listed,
         }
     }
@@ -140,7 +144,7 @@ impl SourceModel {
         if let Some(d) = self.default_effort {
             v["default_effort"] = json!(d);
         }
-        if let Some(w) = own.and_then(|r| r.context_window) {
+        if let Some(w) = own.and_then(|r| r.context_window).or(self.context_window) {
             v["context_window"] = json!(w);
         }
         if let Some(m) = own.and_then(|r| r.input_modalities.as_ref()) {

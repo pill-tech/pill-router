@@ -111,7 +111,8 @@ function SigninDialog({ seed, readiness, onClose }: { seed: SigninSeed | null; r
         <div className="dlg-head">
           <div>
             <DialogTitle>{flow ? `Sign in to ${providerName[flow.provider]}` : seed?.accountId ? `Sign in to ${seed.label}` : "Add account"}</DialogTitle>
-            {flow ? <DialogDescription>{flow.instructions}</DialogDescription> : null}
+            {/* A device code's two labelled boxes are its steps; the router's line for them is written for API callers. */}
+            {flow && !device ? <DialogDescription>{flow.instructions}</DialogDescription> : null}
           </div>
         </div>
 
@@ -127,6 +128,7 @@ function SigninDialog({ seed, readiness, onClose }: { seed: SigninSeed | null; r
                     label="Provider"
                     value={provider}
                     onChange={setProvider}
+                    wrap
                     items={PROVIDERS.map((p) => ({ value: p, label: providerName[p] }))}
                   />
                 </div>
@@ -165,7 +167,7 @@ function SigninDialog({ seed, readiness, onClose }: { seed: SigninSeed | null; r
           <form className="form" onSubmit={(e) => e.preventDefault()}>
             <div className="form" style={{ gap: 6 }}>
               <span className="lbl">{device ? "Open this page" : "Sign-in link"}</span>
-              <div className="code">
+              <div className={device ? "code code-url" : "code"}>
                 <span>{flow.auth_url}</span>
                 <a className="btn btn-sm" href={flow.auth_url} target="_blank" rel="noreferrer noopener">
                   <Icon name="external" size="sm" />

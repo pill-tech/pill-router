@@ -67,7 +67,7 @@ use crate::protocol::{
     harness_validation_banner, methods, quota_signal,
 };
 use crate::router::{
-    HeadlessModeSelect, ModelSelect, ScratchDir, config_option, config_option_values,
+    EffortPlan, HeadlessModeSelect, ModelSelect, ScratchDir, config_option, config_option_values,
     headless_mode_select, headless_session_meta, model_select_explicit,
 };
 
@@ -88,7 +88,7 @@ pub fn probe_preference(provider: SubscriptionProvider) -> &'static [&'static st
         SubscriptionProvider::Antigravity => &["flash-lite", "flash", "gemini"],
         SubscriptionProvider::ClaudeCode => &["haiku", "sonnet"],
         SubscriptionProvider::Codex => &["mini", "spark"],
-        SubscriptionProvider::Muse => &[],
+        SubscriptionProvider::Muse | SubscriptionProvider::Grok => &[],
     }
 }
 
@@ -398,7 +398,7 @@ async fn run_turn(
             params["_meta"] = meta;
         }
         lease.opening = true;
-        let created = child.request(methods::SESSION_NEW, params, None).await;
+        let created = child.new_session(params).await;
         lease.opening = false;
         match created {
             Ok(c) => break c,
@@ -508,8 +508,8 @@ async fn run_turn(
 
 /// One model's turn on the probe session: select `model` (when given and
 /// the session is not known to be on it already; `on` tracks that), set
-/// the headless mode (once per session), then run the prompt. `Err`
-/// carries the raw error text.
+/// the headless mode (once per session) and a Grok model's lowest effort,
+/// then run the prompt. `Err` carries the raw error text.
 #[allow(clippy::too_many_arguments)]
 async fn attempt(
     child: &Arc<AcpChild>,
@@ -550,6 +550,15 @@ async fn attempt(
             .await;
     }
 
+    if provider == SubscriptionProvider::Grok {
+        // The CLI would run the check at the effort last set on any session.
+        // Best effort, like the mode.
+        let options_current = *on == current_model(created);
+        EffortPlan::lowest(created, options_current, on.as_deref())
+            .apply(child, sid)
+            .await;
+    }
+
     // Subscribed before the first prompt goes out, so no update is missed.
     let rx = rx.get_or_insert_with(|| child.subscribe(sid));
     let mut params = json!({
@@ -560,7 +569,7 @@ async fn attempt(
         params["_meta"] = json!({"model": m});
     }
     lease.cancel_first = true;
-    let prompt = child.request(methods::SESSION_PROMPT, params, None);
+    let prompt = child.prompt(params);
     tokio::pin!(prompt);
     let mut signal: Option<String> = None;
     let answer = loop {

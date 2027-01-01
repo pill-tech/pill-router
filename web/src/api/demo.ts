@@ -181,6 +181,7 @@ const SEEDS: Seed[] = [
   ...AG_FLEET,
   // Weekly-only allowance.
   { id: "muse-1", provider: "muse", label: "Muse #1", plan: "standard", buckets: [bucket("seven_day", 24, 98)] },
+  { id: "grok-1", provider: "grok", label: "Grok #1", plan: "SuperGrok", buckets: [bucket("seven_day", 38, 74)] },
 ]
 
 // ---------------------------------------------------------------- account health
@@ -540,6 +541,10 @@ const SUBSCRIPTION_MODELS: Record<Provider, Array<[id: string, name: string, eff
     ["muse-large", "Muse Large"],
     ["muse-spark", "Muse Spark"],
   ],
+  grok: [
+    ["grok-4.6", "Grok 4.6", ["low", "medium", "high", "xhigh"]],
+    ["grok-4.7", "Grok 4.7", ["low", "medium", "high", "xhigh"]],
+  ],
 }
 
 /** Everything else the subscriptions list is discovered too, and starts out removed, so there is something to add. */
@@ -574,6 +579,7 @@ const BUILTIN_WILDCARDS: Array<{ pattern: string; provider: Provider }> = [
   { pattern: "claude-*", provider: "claude_code" },
   { pattern: "gemini-*", provider: "antigravity" },
   { pattern: "muse-*", provider: "muse" },
+  { pattern: "grok-*", provider: "grok" },
 ]
 
 /** Models each subscription source lists on a refresh (its whole list, explicit routes included; Antigravity through its probe). Muse stays passive. */
@@ -581,6 +587,7 @@ const LISTED: Partial<Record<Provider, number>> = {
   codex: SUBSCRIPTION_MODELS.codex.length,
   claude_code: SUBSCRIPTION_MODELS.claude_code.length,
   antigravity: SUBSCRIPTION_MODELS.antigravity.length,
+  grok: SUBSCRIPTION_MODELS.grok.length,
 }
 
 interface ModelUsageSeed {
@@ -1036,9 +1043,9 @@ const AVG_SHAPE = (14 * 1.35 + 10 * 0.45) / 24
 const floorHour = (t: number) => Math.floor(t / H) * H
 
 /** Dollars at API prices one plan-weight unit holds per week, by provider. */
-const USD_WEEK: Record<Provider, number> = { claude_code: 30, codex: 90, antigravity: 25, muse: 40 }
+const USD_WEEK: Record<Provider, number> = { claude_code: 30, codex: 90, antigravity: 25, muse: 40, grok: 40 }
 /** Share of the week a full 5h window holds: a quarter for Antigravity, like the router. */
-const FIVE_SHARE: Record<Provider, number> = { claude_code: 0.18, codex: 0.18, antigravity: 0.25, muse: 0.18 }
+const FIVE_SHARE: Record<Provider, number> = { claude_code: 0.18, codex: 0.18, antigravity: 0.25, muse: 0.18, grok: 0.18 }
 /** Providers whose tiers are measured from use; the rest are estimated from the plan. */
 const MEASURED = new Set<Provider>(["claude_code", "codex"])
 
@@ -1561,6 +1568,7 @@ function detailedForecast(horizon: number, provider: Provider | null, group: str
       { tier_key: "codex:pro", kind: "seven_day", usd_per_window: USD_WEEK.codex, source: "measured", accounts: 2 },
       { tier_key: "antigravity:ultra", kind: "seven_day", usd_per_window: 10 * USD_WEEK.antigravity, source: "nominal", accounts: 0 },
       { tier_key: "muse:standard", kind: "seven_day", usd_per_window: USD_WEEK.muse, source: "nominal", accounts: 0 },
+      { tier_key: "grok:SuperGrok", kind: "seven_day", usd_per_window: USD_WEEK.grok, source: "nominal", accounts: 0 },
     ],
     ...(w
       ? {
@@ -2522,6 +2530,7 @@ function signinProviders(): SigninProviderStatus[] {
     oauth("codex", [], ["PILL_ROUTER_CODEX_OAUTH_CLIENT_ID"]),
     oauth("antigravity", ag, ag),
     { provider: "muse", kind: "device_code", ready: true, missing: [], env_vars: [], config_section: null, hint: null },
+    { provider: "grok", kind: "device_code", ready: true, missing: [], env_vars: [], config_section: null, hint: null },
   ]
 }
 
@@ -2753,7 +2762,7 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
     }
     const flow_id = `flow-${rid()}`
     state.flows.set(flow_id, { provider, label: String(b.label ?? ""), accountId, http })
-    const device = provider === "codex" || provider === "muse"
+    const device = provider === "codex" || provider === "muse" || provider === "grok"
     return {
       flow_id,
       provider,
@@ -2763,6 +2772,7 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
         codex: "https://auth.openai.com/codex/device",
         antigravity: `https://accounts.google.com/o/oauth2/v2/auth?client_id=pill-router&state=${flow_id}`,
         muse: `${typeof window === "undefined" ? "http://127.0.0.1:8317" : window.location.origin}/demo/device`,
+        grok: "https://accounts.x.ai/oauth2/device?user_code=WDJB-MJHT",
       }[provider],
       user_code: device ? "WDJB-MJHT" : null,
       expires_at: at(0.25),
@@ -2772,7 +2782,7 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
   if (path === "/api/accounts/signin/complete") {
     const flow = state.flows.get(String(b.flow_id ?? ""))
     if (!flow) throw notFound("sign-in flow")
-    if (!String(b.input ?? "").trim() && flow.provider !== "codex" && flow.provider !== "muse") throw invalid("Paste the address or code from the sign-in page")
+    if (!String(b.input ?? "").trim() && flow.provider !== "codex" && flow.provider !== "muse" && flow.provider !== "grok") throw invalid("Paste the address or code from the sign-in page")
     state.flows.delete(String(b.flow_id))
     if (flow.accountId) {
       // Re-authentication replaces the vault credential of the same account; no new account appears.
@@ -2784,12 +2794,12 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
       a.status = a.enabled ? "active" : "disabled"
       a.credential_expires_at = at(24 * 20)
       a.last_checked_at = at(0)
-      if (!a.buckets.length) a.buckets = a.provider === "muse" ? [bucket("seven_day", 0, 168)] : [bucket("five_hour", 0, 5), bucket("seven_day", 0, 168)]
+      if (!a.buckets.length) a.buckets = a.provider === "muse" || a.provider === "grok" ? [bucket("seven_day", 0, 168)] : [bucket("five_hour", 0, 5), bucket("seven_day", 0, 168)]
       return { result: { account_id: a.id, provider: a.provider, status: a.status, plan_tier: a.plan_tier, probe_error: null }, account: a }
     }
     const label = flow.label || `${flow.provider} account`
     const id = `${flow.provider.replace("_code", "")}-${label.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")}-${rid().slice(0, 3)}`
-    const acct = seedAccount({ id, provider: flow.provider, label, plan: "pro", http: flow.http, buckets: flow.provider === "muse" ? [bucket("seven_day", 0, 168)] : [bucket("five_hour", 0, 5), bucket("seven_day", 0, 168)] })
+    const acct = seedAccount({ id, provider: flow.provider, label, plan: "pro", http: flow.http, buckets: flow.provider === "muse" || flow.provider === "grok" ? [bucket("seven_day", 0, 168)] : [bucket("five_hour", 0, 5), bucket("seven_day", 0, 168)] })
     acct.account_health = newAccountHealth(flow.provider)
     state.accounts.push(acct)
     return { result: { account_id: id, provider: flow.provider, status: "active", plan_tier: "pro", probe_error: null }, account: acct }

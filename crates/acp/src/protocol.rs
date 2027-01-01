@@ -45,6 +45,8 @@ pub mod codes {
     /// The provider wants the account verified (e.g. Google account
     /// verification for Antigravity) before it serves.
     pub const VALIDATION_REQUIRED: i64 = -32005;
+    /// The account's sign-in was refused: it serves again once signed in.
+    pub const SIGNIN_REQUIRED: i64 = -32006;
 }
 
 /// The tokens one turn used, as the harness counted them: the `usage` of a
@@ -53,8 +55,9 @@ pub mod codes {
 ///
 /// ACP does not fix what the counts include, and a harness may count the
 /// cache inside the input or reasoning beside the output. This meaning was
-/// confirmed for Claude Code and Codex, by reading their adapters, and for
-/// Antigravity, from a real result with cached tokens (build 1.5.2). Add
+/// confirmed for Claude Code and Codex, by reading their adapters, for
+/// Antigravity, from a real result with cached tokens (build 1.5.2), and for
+/// Grok, by giving its CLI (1.0.122) replies of known counts. Add
 /// another harness only once such a result of it has been read. The
 /// `usage_update` a harness sends during a turn is how full the context is,
 /// never the tokens used.
@@ -77,6 +80,7 @@ impl TurnUsage {
             SubscriptionProvider::ClaudeCode
             | SubscriptionProvider::Codex
             | SubscriptionProvider::Antigravity => {}
+            SubscriptionProvider::Grok => return Self::of_grok_result(result),
             SubscriptionProvider::Muse => return None,
         }
         let usage = result.get("usage")?;
@@ -93,6 +97,28 @@ impl TurnUsage {
             cache_read_tokens: count("cachedReadTokens"),
             cache_write_tokens: count("cachedWriteTokens"),
             thought_tokens: count("thoughtTokens"),
+        };
+        (read != Self::default()).then_some(read)
+    }
+
+    /// Grok's CLI puts its count in `_meta.usage`, with the cache inside the
+    /// input and reasoning inside the output.
+    fn of_grok_result(result: &Value) -> Option<Self> {
+        let usage = result.pointer("/_meta/usage")?;
+        let count = |key: &str| {
+            usage
+                .get(key)
+                .and_then(Value::as_u64)
+                .filter(|n| *n <= MAX_TOKEN_COUNT)
+                .unwrap_or(0)
+        };
+        let cached = count("cachedReadTokens");
+        let read = Self {
+            input_tokens: count("inputTokens").saturating_sub(cached),
+            output_tokens: count("outputTokens"),
+            cache_read_tokens: cached,
+            cache_write_tokens: 0,
+            thought_tokens: count("reasoningTokens"),
         };
         (read != Self::default()).then_some(read)
     }

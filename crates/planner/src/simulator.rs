@@ -30,6 +30,8 @@ use crate::jit::{self, JitPolicy, JitRedemption};
 pub const LIMIT_FRAC: f64 = 0.95;
 /// A window counts as dry at this utilization.
 pub const DRY_FRAC: f64 = 0.99;
+/// A plan metered by the month (Grok) refills every 30 days.
+pub const MONTH_HOURS: i64 = 30 * 24;
 pub const ANTIGRAVITY_DEFAULT_FAMILIES: [&str; 3] = ["claude_gpt", "gemini_argon", "gemini"];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -70,6 +72,11 @@ impl Window {
         }
     }
 
+    /// Whether this long window is a month, not a week.
+    pub fn is_month(&self) -> bool {
+        self.period_hours == MONTH_HOURS
+    }
+
     /// Natural resets up to `t`.
     pub fn roll(&mut self, t: DateTime<Utc>) {
         if self.period_hours <= 0 {
@@ -103,6 +110,8 @@ pub struct Lane {
     /// `None` = base all-model lane; otherwise scoped allowance or quota family.
     pub scope: Option<String>,
     pub five: Option<Window>,
+    /// The long window: a week, or a month on a plan metered by the month
+    /// ([`Window::is_month`]).
     pub week: Option<Window>,
     /// Consumption also draws down the base lane (non-independent scoped allowance).
     pub draws_base: bool,
@@ -277,7 +286,7 @@ pub fn clear_targets(acct: &SimAccount, grant: &BankedGrant) -> Vec<(usize, Wind
             // a model-launch reset) clears the one shared (unscoped) 5h
             // window, never another lane's weekly one. Only Claude Code has
             // that shape: Antigravity families each have their own 5h window,
-            // and Codex / Muse scoped grants are not known to touch it. A
+            // and Codex / Muse / Grok scoped grants are not known to touch it. A
             // full shared 5h window then also satisfies `requires_limit`,
             // since it is a limit the grant clears.
             if scoped_grant
@@ -1644,6 +1653,32 @@ pub fn build_accounts_with_locks_and_priorities(
                         draws_base: false,
                     });
                 }
+            } else if a.provider == SubscriptionProvider::Grok {
+                // Metered by the week or by the month, never by 5 hours. A
+                // polled account models the one window it reports; with none
+                // it can read, it has no lane (nothing to forecast from, so
+                // never a made-up fresh week). One never polled assumes a
+                // fresh week.
+                let week = match (
+                    find(BucketKind::SevenDay, None),
+                    find(BucketKind::SpendCap, None),
+                ) {
+                    (Some(b), _) => Some(Window::from_bucket(b, cap7, now, 168)),
+                    (None, Some(b)) => {
+                        let cap = cap7 * MONTH_HOURS as f64 / 168.0;
+                        Some(Window::from_bucket(b, cap, now, MONTH_HOURS))
+                    }
+                    (None, None) if q.is_some_and(|q| q.polled_at().is_some()) => None,
+                    (None, None) => Some(Window::fresh(cap7, now, 168)),
+                };
+                if week.is_some() {
+                    lanes.push(Lane {
+                        scope: None,
+                        five: None,
+                        week,
+                        draws_base: false,
+                    });
+                }
             } else {
                 lanes.push(Lane {
                     scope: None,
@@ -1705,6 +1740,7 @@ pub fn attach_grants(accounts: &[SimAccount], grants: &[BankedGrant]) -> Vec<Sim
 pub(crate) mod tests {
     use super::*;
     use crate::demand::StreamDemand;
+    use pill_router_core::quota::BucketKey;
 
     pub fn t0() -> DateTime<Utc> {
         DateTime::parse_from_rfc3339("2026-12-07T00:00:00Z")
@@ -2087,7 +2123,7 @@ pub(crate) mod tests {
     fn workspace_quota(id: &str, used: f64) -> AccountQuota {
         let mut q = AccountQuota::new(id, SubscriptionProvider::Antigravity, t0());
         q.upsert_bucket(QuotaBucket::new(
-            pill_router_core::quota::BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"),
+            BucketKey::scoped(BucketKind::FamilySevenDay, "gemini"),
             used,
             Some(t0() + Duration::hours(72)),
         ));
@@ -2196,6 +2232,73 @@ pub(crate) mod tests {
         assert!((week.used_usd - (0.4 * cap + 2.0)).abs() < 1e-6);
     }
 
+    /// The account of `provider` built from these windows (kind, percent used,
+    /// hours to its reset), `None` if it was never polled, and the capacity of
+    /// its week.
+    fn built(
+        provider: SubscriptionProvider,
+        buckets: Option<Vec<(BucketKind, f64, i64)>>,
+    ) -> (Vec<SimAccount>, f64) {
+        let a = AccountConfig {
+            provider,
+            plan_tier: String::new(),
+            ..ag_config("a")
+        };
+        let cal = Calibration::default();
+        let cap7 = cal.account_capacity(&a, WindowKind::SevenDay);
+        let quota = buckets.map(|buckets| {
+            let mut q = AccountQuota::new("a", provider, t0());
+            for (kind, used, reset_h) in buckets {
+                let reset = Some(t0() + Duration::hours(reset_h));
+                q.upsert_bucket(QuotaBucket::new(BucketKey::new(kind), used, reset));
+            }
+            q
+        });
+        let quotas: Vec<AccountQuota> = quota.into_iter().collect();
+        (build_accounts(&[a], &quotas, &cal, t0()), cap7)
+    }
+
+    #[test]
+    fn a_grok_account_has_only_the_window_it_reports() {
+        let grok = SubscriptionProvider::Grok;
+        let lane = |buckets: Option<Vec<(BucketKind, f64, i64)>>| {
+            let (accounts, cap7) = built(grok, buckets);
+            assert!(accounts[0].lanes.iter().all(|l| l.five.is_none()));
+            (accounts[0].lanes.first().and_then(|l| l.week.clone()), cap7)
+        };
+        let (week, cap7) = lane(Some(vec![(BucketKind::SevenDay, 25.0, 50)]));
+        let week = week.unwrap();
+        assert!(!week.is_month());
+        assert_eq!((week.cap_usd, week.period_hours), (cap7, 168));
+        assert_eq!(week.resets_at, t0() + Duration::hours(50));
+
+        let (month, _) = lane(Some(vec![(BucketKind::SpendCap, 50.0, 17 * 24)]));
+        let month = month.unwrap();
+        assert!(month.is_month());
+        assert!((month.cap_usd - cap7 * 30.0 / 7.0).abs() < 1e-6);
+        assert!((month.used_frac() - 0.5).abs() < 1e-9);
+        assert_eq!(month.resets_at, t0() + Duration::days(17));
+        assert_eq!(month.period_hours, 30 * 24);
+
+        // Polled, with nothing readable: nothing is made up.
+        assert_eq!(lane(Some(vec![])).0, None);
+        // Never polled: a fresh week, as for everyone.
+        assert_eq!(lane(None).0, Some(Window::fresh(cap7, t0(), 168)));
+    }
+
+    /// Codex's own spend cap is no quota window: its account is as without.
+    #[test]
+    fn a_codex_spend_cap_changes_nothing() {
+        let windows = vec![
+            (BucketKind::FiveHour, 10.0, 3),
+            (BucketKind::SevenDay, 20.0, 90),
+        ];
+        let mut capped = windows.clone();
+        capped.push((BucketKind::SpendCap, 100.0, 400));
+        let codex = SubscriptionProvider::Codex;
+        assert_eq!(built(codex, Some(windows)).0, built(codex, Some(capped)).0);
+    }
+
     /// A Claude-shaped account: shared 5h + base week, plus `opus` and
     /// `fable` scoped weekly lanes that draw on the base week.
     fn scoped_lanes_account(p: SubscriptionProvider) -> SimAccount {
@@ -2273,7 +2376,11 @@ pub(crate) mod tests {
 
     #[test]
     fn codex_and_muse_scoped_grants_leave_the_shared_five_hour_alone() {
-        for p in [SubscriptionProvider::Codex, SubscriptionProvider::Muse] {
+        for p in [
+            SubscriptionProvider::Codex,
+            SubscriptionProvider::Muse,
+            SubscriptionProvider::Grok,
+        ] {
             let acct = scoped_lanes_account(p);
             let g = grant_of(
                 p,

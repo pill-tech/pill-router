@@ -3567,6 +3567,7 @@ mod tests {
             default_effort: None,
             speeds: Vec::new(),
             default_speed: None,
+            context_window: None,
             first_seen_at: r.now(),
             last_seen_at: r.now(),
         }]);

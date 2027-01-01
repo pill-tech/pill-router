@@ -13,6 +13,9 @@ describe("format", () => {
     expect(bucketLabel("five_hour")).toBe("5 hour")
     expect(bucketLabel("seven_day")).toBe("Weekly")
     expect(bucketLabel("seven_day", "muse")).toBe("Allowance")
+    expect(bucketLabel("seven_day", "grok")).toBe("Weekly")
+    expect(bucketLabel("spend_cap", "grok")).toBe("Monthly")
+    expect(bucketLabel("spend_cap", "codex")).toBe("Spend cap")
     expect(bucketLabel("scoped_weekly:fable")).toBe("Fable weekly")
     expect(bucketLabel("family_seven_day:gemini_argon")).toBe("Gemini Argon weekly")
     expect(bucketLabel("family_seven_day:gemini")).toBe("Gemini weekly")
@@ -83,6 +86,7 @@ describe("format", () => {
     expect(httpOauthAllowed("codex")).toBe(true)
     expect(httpOauthAllowed("antigravity")).toBe(false)
     expect(httpOauthAllowed("muse")).toBe(false)
+    expect(httpOauthAllowed("grok")).toBe(false)
   })
 
   test("skip reasons", () => {

@@ -2,8 +2,9 @@
 //!
 //! 1. `start_signin(provider, label)` returns either an OAuth authorize URL
 //!    (PKCE S256 + `state`, for Claude Code, Codex and Antigravity) or a device
-//!    code (Muse, via the official CLI's `login` in the account's home; it takes
-//!    no arguments and starts the device flow itself).
+//!    code (Muse and Grok, via the official CLI's own login in the account's
+//!    home: `muse login` starts the device flow itself, Grok's needs
+//!    `--device-auth`).
 //! 2. `complete_signin(flow_id, input)` accepts the pasted callback URL, the bare
 //!    code, or `code#state`; validates `state` (only a bare code may lack it);
 //!    exchanges the code; seals the resulting credential in the vault; adds the
@@ -40,16 +41,15 @@ use std::fmt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 
 use crate::account_identity::{
     META_EMAIL, META_WORKSPACE_DOMAIN, META_WORKSPACE_TIER_PENDING, clean_domain, clean_email,
     clear_workspace_tier_pending, is_unpaid_plan, mark_workspace_tier_pending,
 };
 use crate::error::{AccountWork, AcpError, AcpResult};
-use crate::harness::{
-    DEFAULT_ACCESS_TOKEN_SECS, MUSE_CREDENTIAL_FILE, TERMINATE_GRACE, account_home,
-};
+use crate::grok;
+use crate::harness::{DEFAULT_ACCESS_TOKEN_SECS, TERMINATE_GRACE, account_home, read_capped_line};
 use crate::pollers::{
     META_ORG_REF, PollerRegistry, QuotaPoller, apply_poll_result_at, persist_plan_tiers,
     plan_tier_change, record_unless_removed,
@@ -88,6 +88,8 @@ pub struct SigninSettings {
     /// Arguments for the Muse CLI device login (`muse login` takes none and
     /// starts the device flow).
     pub muse_login_args: Vec<String>,
+    /// Arguments for the Grok CLI device login.
+    pub grok_login_args: Vec<String>,
     pub flow_ttl_secs: u64,
     /// Max seconds `complete_signin` waits for a device login to finish.
     pub device_wait_secs: u64,
@@ -157,6 +159,7 @@ impl Default for SigninSettings {
                 ],
             },
             muse_login_args: vec!["login".into()],
+            grok_login_args: grok::LOGIN_ARGS.map(String::from).to_vec(),
             flow_ttl_secs: 15 * 60,
             device_wait_secs: 120,
         }
@@ -235,7 +238,9 @@ impl SigninSettings {
         match provider {
             SubscriptionProvider::ClaudeCode => &mut self.claude_code,
             SubscriptionProvider::Codex => &mut self.codex,
-            SubscriptionProvider::Antigravity | SubscriptionProvider::Muse => &mut self.antigravity,
+            SubscriptionProvider::Antigravity
+            | SubscriptionProvider::Muse
+            | SubscriptionProvider::Grok => &mut self.antigravity,
         }
     }
 
@@ -244,7 +249,7 @@ impl SigninSettings {
             SubscriptionProvider::ClaudeCode => Some(&self.claude_code),
             SubscriptionProvider::Codex => Some(&self.codex),
             SubscriptionProvider::Antigravity => Some(&self.antigravity),
-            SubscriptionProvider::Muse => None,
+            SubscriptionProvider::Muse | SubscriptionProvider::Grok => None,
         }
     }
 }
@@ -318,9 +323,13 @@ pub struct SigninProviderStatus {
 }
 
 impl SigninSettings {
-    /// Readiness of every provider. `muse_binary` is the resolved Muse CLI
-    /// path when it was found (Muse signs in through its own CLI).
-    pub fn readiness(&self, muse_binary: Option<&str>) -> Vec<SigninProviderStatus> {
+    /// Readiness of every provider. `has_cli`: whether the CLI of a provider
+    /// that signs in through its own
+    /// ([`SubscriptionProvider::signs_in_with_cli`]) was found.
+    pub fn readiness(
+        &self,
+        has_cli: impl Fn(SubscriptionProvider) -> bool,
+    ) -> Vec<SigninProviderStatus> {
         let mut out = Vec::new();
         for (provider, _) in OAUTH_PROVIDERS {
             let ep = self.endpoints(provider).expect("oauth provider");
@@ -354,19 +363,23 @@ impl SigninSettings {
                 hint,
             });
         }
-        out.push(SigninProviderStatus {
-            provider: SubscriptionProvider::Muse,
+        let with_cli = SubscriptionProvider::ALL
+            .into_iter()
+            .filter(SubscriptionProvider::signs_in_with_cli);
+        out.extend(with_cli.map(|provider| SigninProviderStatus {
+            provider,
             kind: SigninKind::DeviceCode,
             // Device sign-in needs no client config; a missing CLI only warns.
             ready: true,
             missing: Vec::new(),
             env_vars: Vec::new(),
             config_section: None,
-            hint: muse_binary.is_none().then(|| {
-                "The muse CLI was not found on PATH; set [harness.binaries.muse] if it lives elsewhere."
-                    .to_string()
+            hint: (!has_cli(provider)).then(|| {
+                format!(
+                    "The {provider} CLI was not found on PATH; set [harness.binaries.{provider}] if it lives elsewhere."
+                )
             }),
-        });
+        }));
         out
     }
 }
@@ -471,6 +484,19 @@ impl DeviceLogin {
         match work {
             Some(work) => drop(work.after(end).await),
             None => end.await,
+        }
+    }
+}
+
+/// Hand on each line `from` prints, and read it to its end even once nobody
+/// listens, so the command never blocks on a full pipe. Never logged: the
+/// lines hold a sign-in code.
+async fn forward_lines(from: impl AsyncRead + Unpin, to: tokio::sync::mpsc::Sender<String>) {
+    let mut reader = BufReader::new(from);
+    let mut buf = Vec::new();
+    while let Ok(Some(whole)) = read_capped_line(&mut reader, &mut buf, 16 * 1024).await {
+        if whole {
+            let _ = to.send(String::from_utf8_lossy(&buf).into_owned()).await;
         }
     }
 }
@@ -663,6 +689,7 @@ fn provider_prefix(p: SubscriptionProvider) -> &'static str {
         SubscriptionProvider::Codex => "codex",
         SubscriptionProvider::Antigravity => "ag",
         SubscriptionProvider::Muse => "muse",
+        SubscriptionProvider::Grok => "grok",
     }
 }
 
@@ -751,15 +778,12 @@ impl SigninManager {
 
     /// Non-secret sign-in readiness of every provider.
     pub fn providers(&self) -> Vec<SigninProviderStatus> {
-        let muse = self
-            .config
-            .current()
-            .harness
-            .binary_for(SubscriptionProvider::Muse);
-        let found =
-            pill_router_core::config::find_on_path(&muse.path, std::env::var_os("PATH").as_deref());
-        self.settings()
-            .readiness(found.as_ref().map(|_| muse.path.as_str()))
+        let cfg = self.config.current();
+        let path = std::env::var_os("PATH");
+        self.settings().readiness(|p| {
+            let bin = cfg.harness.binary_for(p).path;
+            pill_router_core::config::find_on_path(&bin, path.as_deref()).is_some()
+        })
     }
 
     /// Number of flows still waiting for completion.
@@ -931,9 +955,10 @@ impl SigninManager {
         self.flows.lock().await.retain(|_, f| f.expires_at > now);
         let flow_id = format!("flow_{}", uuid::Uuid::new_v4().simple());
 
-        if provider == SubscriptionProvider::Muse {
+        if provider.signs_in_with_cli() {
             return self
                 .start_device(
+                    provider,
                     flow_id,
                     label,
                     target_account_id.clone(),
@@ -1003,15 +1028,16 @@ impl SigninManager {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn start_device(
         &self,
+        provider: SubscriptionProvider,
         flow_id: String,
         label: &str,
         target_account_id: Option<String>,
         http_oauth_enabled: bool,
         expires_at: DateTime<Utc>,
     ) -> AcpResult<SigninStart> {
-        let provider = SubscriptionProvider::Muse;
         // A re-sign-in logs in again inside the account's existing home.
         let account_id = target_account_id
             .clone()
@@ -1031,7 +1057,7 @@ impl SigninManager {
             }
         };
         made?;
-        let (child, auth_url, user_code) = match self.launch_login(&home).await {
+        let (child, auth_url, user_code) = match self.launch_login(provider, &home).await {
             Ok(launched) => launched,
             Err(e) => {
                 finish(work).await;
@@ -1067,13 +1093,16 @@ impl SigninManager {
         })
     }
 
-    /// Run Muse's own login in `home` until it prints its link: the command,
-    /// the link and the code to enter there.
+    /// Run the provider's own login in `home` until it prints its link: the
+    /// command, the link and the code to enter there.
     async fn launch_login(
         &self,
+        provider: SubscriptionProvider,
         home: &std::path::Path,
     ) -> AcpResult<(crate::process::OwnedChild, String, Option<String>)> {
-        let provider = SubscriptionProvider::Muse;
+        if provider == SubscriptionProvider::Grok {
+            return self.launch_grok_login(home).await;
+        }
         let bin = self.config.current().harness.binary_for(provider);
         let mut child = crate::process::OwnedChild::new(
             crate::harness::provider_command(provider, &bin.path, home)?
@@ -1126,6 +1155,48 @@ impl SigninManager {
         let auth_url = auth_url
             .ok_or_else(|| AcpError::Signin("device login printed no verification url".into()))?;
         Ok((child, auth_url, user_code))
+    }
+
+    /// [`Self::launch_login`] for Grok, whose CLI prints the link and the code
+    /// for a person at a terminal: today on stderr, so both outputs are read.
+    async fn launch_grok_login(
+        &self,
+        home: &std::path::Path,
+    ) -> AcpResult<(crate::process::OwnedChild, String, Option<String>)> {
+        let provider = SubscriptionProvider::Grok;
+        grok::write_settings(home)?;
+        let bin = self.config.current().harness.binary_for(provider);
+        let mut child = crate::process::OwnedChild::new(
+            crate::harness::provider_command(provider, &bin.path, home)?
+                .args(&self.settings().grok_login_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| AcpError::Signin(format!("cannot start `{}` login: {e}", bin.path)))?,
+        );
+        let (lines, mut printed) = tokio::sync::mpsc::channel(16);
+        if let Some(out) = child.stdout.take() {
+            tokio::spawn(forward_lines(out, lines.clone()));
+        }
+        if let Some(err) = child.stderr.take() {
+            tokio::spawn(forward_lines(err, lines.clone()));
+        }
+        drop(lines);
+        let mut found = grok::LoginOutput::default();
+        let scan = async {
+            while let Some(line) = printed.recv().await {
+                if found.read(&line) {
+                    break;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), scan).await;
+        let url = found
+            .url
+            .ok_or_else(|| AcpError::Signin("device login printed no verification url".into()))?;
+        Ok((child, url, found.code))
     }
 
     /// Finish a flow with the pasted callback URL / code (ignored for device flows).
@@ -1246,21 +1317,21 @@ impl SigninManager {
                     if !status.success() {
                         return Err(AcpError::Signin(format!("device login failed ({status})")));
                     }
-                    let cred_path = home.join(MUSE_CREDENTIAL_FILE);
+                    let provider = flow.provider;
                     let cred =
-                        std::fs::read_to_string(&cred_path)
-                            .ok()
-                            .map(|text| OAuthCredential {
-                                access_token: SecretString::new(text),
-                                ..Default::default()
-                            });
+                        crate::harness::read_home_credential(provider, &home).map(|(cred, _)| cred);
+                    if cred.is_none() && provider == SubscriptionProvider::Grok {
+                        return Err(AcpError::Signin(
+                            "the Grok CLI ended without a sign-in; start again".into(),
+                        ));
+                    }
                     let target = flow
                         .target_account_id
                         .as_deref()
-                        .map(|id| self.existing_account(SubscriptionProvider::Muse, id))
+                        .map(|id| self.existing_account(provider, id))
                         .transpose()?;
                     self.record_account(
-                        SubscriptionProvider::Muse,
+                        provider,
                         &account_id,
                         &flow.label,
                         cred.as_ref(),
@@ -1694,9 +1765,9 @@ impl SigninManager {
     ) -> AcpResult<()> {
         let (id, provider) = (account.id.as_str(), account.provider);
         self.record_signed_in(account, |live| {
-            // Muse's own login wrote its home already.
+            // A CLI's own login wrote its home already.
             if let Some(c) = cred
-                && provider != SubscriptionProvider::Muse
+                && !provider.signs_in_with_cli()
             {
                 // Before the home copy, which would take the project along.
                 self.forget_project_of_another_identity(live, c)?;
@@ -2068,7 +2139,14 @@ mod tests {
                 std::fs::create_dir_all(&home).unwrap();
             }
             let gone = Some("mu-1".to_string());
-            let start = m.start_device("flow_1".into(), "", gone, false, Utc::now());
+            let start = m.start_device(
+                SubscriptionProvider::Muse,
+                "flow_1".into(),
+                "",
+                gone,
+                false,
+                Utc::now(),
+            );
             let said = start.await.unwrap_err().to_string();
             assert!(said.contains("was removed during its sign-in"), "{said}");
             // Long enough for a delete in the background.
@@ -2307,7 +2385,7 @@ mod tests {
     #[test]
     fn readiness_reports_missing_oauth_clients() {
         let s = SigninSettings::default();
-        let r = s.readiness(None);
+        let r = s.readiness(|_| false);
         let get = |p: SubscriptionProvider| r.iter().find(|x| x.provider == p).unwrap();
         assert!(get(SubscriptionProvider::ClaudeCode).ready);
         assert!(get(SubscriptionProvider::Codex).ready);
@@ -2326,12 +2404,21 @@ mod tests {
         assert!(muse.ready);
         assert_eq!(muse.kind, SigninKind::DeviceCode);
         assert!(muse.hint.is_some());
+        let grok = get(SubscriptionProvider::Grok);
+        assert!(grok.ready);
+        assert_eq!(grok.kind, SigninKind::DeviceCode);
+        assert!(
+            grok.hint
+                .as_ref()
+                .unwrap()
+                .contains("[harness.binaries.grok]")
+        );
 
         let s = SigninSettings::from_lookup(|k| match k {
             "PILL_ROUTER_ANTIGRAVITY_OAUTH_CLIENT_ID" => Some("id".into()),
             _ => None,
         });
-        let r = s.readiness(Some("/bin/muse"));
+        let r = s.readiness(|p| p == SubscriptionProvider::Muse);
         let ag = r
             .iter()
             .find(|x| x.provider == SubscriptionProvider::Antigravity)

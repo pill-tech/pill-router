@@ -51,19 +51,28 @@ fn user(text: &str) -> Value {
 }
 
 /// The reply every turn gets from a model whose blobs start with `blob`: the
-/// `n`th request's reasoning, then a message. Streamed if asked.
+/// `n`th request's reasoning, then a message. Streamed if asked. An empty
+/// `model` is left out.
 fn reply(n: usize, model: &str, blob: &str, summary: &[&str], stream: bool) -> Response {
     let output = vec![
         reasoning(&format!("rs_{n}"), summary, &format!("{blob}{n}")),
         message(&format!("msg_{n}"), &format!("answer {n}")),
     ];
-    let done = json!({"id": format!("resp_{n}"), "object": "response", "status": "completed",
-        "model": model, "output": output, "usage": {"input_tokens": 9, "output_tokens": 3}});
+    let named = |mut v: Value| {
+        if !model.is_empty() {
+            v["model"] = json!(model);
+        }
+        v
+    };
+    let done = named(
+        json!({"id": format!("resp_{n}"), "object": "response", "status": "completed",
+        "output": output, "usage": {"input_tokens": 9, "output_tokens": 3}}),
+    );
     if !stream {
         return json_resp(200, done);
     }
     let mut events = vec![json!({"type": "response.created",
-        "response": {"id": format!("resp_{n}"), "model": model, "status": "in_progress"}})];
+        "response": named(json!({"id": format!("resp_{n}"), "status": "in_progress"}))})];
     for (i, item) in output.iter().enumerate() {
         events.push(json!({"type": "response.output_item.done", "output_index": i, "item": item}));
     }
@@ -672,13 +681,8 @@ fn restarted(h: &Harness, toml: &str) -> Harness {
     }
 }
 
-/// A Responses upstream that serves `reported` under any name it is asked for.
-async fn deployment(rec: &Recorder, reported: &'static str, blob: &'static str) -> String {
-    deployment_as(rec, move |_| (reported, blob)).await
-}
-
-/// [`deployment`], whose `n`th reply is `reply_as(n)`: the model it names and
-/// the blob it carries.
+/// A Responses upstream whose `n`th reply is `reply_as(n)`, whatever it is
+/// asked for: the model it names (empty: none) and the blob it carries.
 async fn deployment_as(
     rec: &Recorder,
     reply_as: impl Fn(usize) -> (&'static str, &'static str) + Clone + Send + Sync + 'static,
@@ -708,8 +712,9 @@ async fn grok_behind_a_chosen_name_gets_its_reasoning_back() {
     for stream in [false, true] {
         for private in [false, true] {
             let (grok, gpt) = (Recorder::default(), Recorder::default());
-            let a = deployment(&grok, GROK, GROK_BLOB).await;
-            let b = deployment(&gpt, GPT, GPT_BLOB).await;
+            // The third reply names no model: what the others said stays.
+            let a = deployment_as(&grok, |n| (if n == 3 { "" } else { GROK }, GROK_BLOB)).await;
+            let b = deployment_as(&gpt, |n| (if n == 3 { "" } else { GPT }, GPT_BLOB)).await;
             let toml = [
                 provider("host-a", "openai_responses", &format!("{a}/v1"), ""),
                 provider("host-b", "openai_responses", &format!("{b}/v1"), ""),
@@ -719,7 +724,7 @@ async fn grok_behind_a_chosen_name_gets_its_reasoning_back() {
             .concat();
             let mut h = Harness::new(&toml);
             let mut input = vec![user("hi")];
-            for model in ["prod-chat", "prod-code", "prod-chat", "prod-code"] {
+            for model in ["prod-chat", "prod-code"].repeat(3) {
                 let output = turn(&h, model, &input, stream, private).await;
                 input.extend(output);
                 input.push(user("more"));
@@ -739,7 +744,8 @@ async fn grok_behind_a_chosen_name_gets_its_reasoning_back() {
                     if !recorded {
                         sent.retain(|b| b.starts_with(blob));
                     }
-                    assert_eq!(sent, [format!("{blob}1"), format!("{blob}2")], "{what}");
+                    let all = [1, 2, 3].map(|n| format!("{blob}{n}"));
+                    assert_eq!(sent, all, "{what}");
                 }
             }
         }

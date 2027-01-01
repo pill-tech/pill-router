@@ -386,7 +386,8 @@ pub fn bootstrap_with(
             .with_prompt_caps(pool.prompt_caps().clone()),
     );
     let acp = AcpRouter::new(config.clone(), pool.clone(), db.clone(), harness.clone());
-    let pollers = PollerLoop::default_pollers(&config, &data_dir, http.clone(), &db, &vault);
+    let mut pollers = PollerLoop::default_pollers(&config, &data_dir, http.clone(), &db, &vault);
+    PollerLoop::add_harness_pollers(&mut pollers, &harness);
     let poller = Arc::new(PollerLoop::new(
         config.clone(),
         pool.clone(),

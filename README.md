@@ -14,7 +14,7 @@ Part of [pill.dev](https://pill.dev).
 
 ## What it does
 
-- **ACP-first subscription pooling:** Pool Claude Code, Codex, Antigravity, and Muse accounts with isolated per-account homes and official harnesses. Optional per-provider HTTP OAuth executor for Claude and Codex; Antigravity and Muse completions stay strictly ACP-only (Antigravity quota is read from Google's Cloud Code quota summary, with an ACP probe as fallback; the same `pollers.antigravity_quota_summary` switch lets pill-router set up a missing Cloud Code project through `onboardUser`, which changes the Google account; see [SECURITY.md](SECURITY.md)).
+- **ACP-first subscription pooling:** Pool Claude Code, Codex, Antigravity, Muse, and Grok accounts with isolated per-account homes and official harnesses. Optional per-provider HTTP OAuth executor for Claude and Codex; Antigravity, Muse and Grok completions stay strictly ACP-only (Antigravity quota is read from Google's Cloud Code quota summary, with an ACP probe as fallback; the same `pollers.antigravity_quota_summary` switch lets pill-router set up a missing Cloud Code project through `onboardUser`, which changes the Google account; see [SECURITY.md](SECURITY.md)).
 - **Custom API provider mesh:** Add unlimited OpenAI-, Anthropic-, and Gemini-compatible API providers with ordered failover, weighted / lowest-latency / lowest-cost load balancing, model alias mapping, circuit breakers, and daily/monthly spend caps.
 - **Canonical model routes & bucket graph:** Map one model (e.g. `claude-opus-5-5`) across multiple subscription pools and API fallbacks, while internally tracking per-model token burn and prompt-cache hit rates across shared 5h, 7d, and scoped quota buckets.
 - **Protocol fidelity:** Preserves thinking blocks and family-scoped thought signatures, server-side compaction (`/v1/responses/compact`), Codex web search (`/v1/alpha/search`), image generation, session affinity with monotonic 429 lock guards, and pre-commit failover on empty or capacity-error streams.
@@ -49,7 +49,7 @@ mkdir -p config && sudo chown 10001:10001 config
 PILL_ROUTER_PORTAL_PASSWORD='choose-a-long-password' docker compose up -d   # http://127.0.0.1:8317
 ```
 
-The image (`ghcr.io/pill-tech/pill-router`, amd64 and arm64) runs as a non-root user with every auth gate on. It covers the API provider mesh and Claude Code / Codex HTTP OAuth accounts; ACP harness accounts (Antigravity, Muse, CLI harnesses) are better run natively. See [`docs/docker.md`](docs/docker.md).
+The image (`ghcr.io/pill-tech/pill-router`, amd64 and arm64) runs as a non-root user with every auth gate on. It covers the API provider mesh and Claude Code / Codex HTTP OAuth accounts; ACP harness accounts (Antigravity, Muse, Grok, CLI harnesses) are better run natively. See [`docs/docker.md`](docs/docker.md).
 
 ### Prebuilt archives or source
 
@@ -111,6 +111,7 @@ Each subscription account runs the provider's ACP server in its own home under `
 | `codex` | `codex-acp` | Reads `<home>/.codex/auth.json`; `config.toml` forces file-based ChatGPT credentials |
 | `antigravity` | `agy_acp_server.par` (`.exe` on Windows) | `ANTIGRAVITY_ACP_EXECUTABLE` overrides; `--uid=` on Linux; signs in with `oauth-personal` from `<home>/.gemini/antigravity-acp/acp_token.json` |
 | `muse` | `muse acp` | Device sign-in through the Muse CLI |
+| `grok` | `grok --no-auto-update agent --no-leader stdio` | Needs Grok CLI 1.0.122 or newer; `GROK_EXECUTABLE` overrides; device sign-in through the Grok CLI, which keeps `<home>/.grok/auth.json` |
 
 ```toml
 [harness.binaries.codex]
@@ -118,11 +119,19 @@ path = "/usr/local/bin/codex-acp"
 args = []
 ```
 
+To add a Grok account, install its CLI on the router's machine and use **Add account**, which shows a link and a code to approve with your Grok plan:
+
+```bash
+npm install -g @xai-official/grok
+```
+
+Grok answers from your plan, never from an xAI API key, and its sessions run without tools (no shell, files, web or MCP), native `/acp` ones included. For an xAI API key, add `https://api.x.ai/v1` as a custom API provider instead.
+
 A configured entry is used exactly as written. `pill-router doctor` shows which binary each provider resolves to.
 
 ## Remote sign-in
 
-The portal's **Add account** and the `account_signin_start` MCP tool return a sign-in link (or a device code for Muse). Claude Code and Codex use their public PKCE clients out of the box. Antigravity signs in with Google OAuth, which needs a client ID and secret of your own:
+The portal's **Add account** and the `account_signin_start` MCP tool return a sign-in link (or a device code for Muse and Grok). Claude Code and Codex use their public PKCE clients out of the box. Antigravity signs in with Google OAuth, which needs a client ID and secret of your own:
 
 ```toml
 [signin.antigravity]

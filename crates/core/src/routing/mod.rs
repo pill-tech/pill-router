@@ -70,7 +70,9 @@ impl RoutingStrategy {
                 RoutingStrategy::Soonest7dReset
             }
             Some(SubscriptionProvider::Antigravity) => RoutingStrategy::FamilySoonestReset,
-            Some(SubscriptionProvider::Muse) => RoutingStrategy::MostRemaining,
+            Some(SubscriptionProvider::Muse) | Some(SubscriptionProvider::Grok) => {
+                RoutingStrategy::MostRemaining
+            }
             // API pools default to ordered failover.
             None => RoutingStrategy::StrictPriority,
         }

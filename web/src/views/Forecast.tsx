@@ -26,7 +26,7 @@ import type {
   WhatIfDelta,
 } from "../api/types"
 import { CapBar, EstChip } from "../components/Capacity"
-import { EVENT_WORD, ForecastChart, Swimlanes, type ChartCompare, type ChartMark } from "../components/ForecastChart"
+import { eventWord, ForecastChart, Swimlanes, type ChartCompare, type ChartMark } from "../components/ForecastChart"
 import { Icon } from "../components/Icon"
 import { Bar, BlockError, Button, Confirm, Empty, Loading, Pick, ReloadNotice, Seg, Skel, Stamp, SwitchRow, notifyError, run } from "../components/ui"
 import {
@@ -550,7 +550,7 @@ function UnlockRow({ u, now }: { u: ForecastUnlock; now: number }) {
       <span className="t">
         <b>{u.account_label}</b>
         <span className="sub">
-          {EVENT_WORD[u.kind]}
+          {eventWord(u)}
           {u.group ? ` · ${scopeName(u.group)}` : ""}
         </span>
       </span>

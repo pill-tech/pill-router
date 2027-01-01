@@ -70,6 +70,7 @@ pub fn provider_name(p: SubscriptionProvider) -> &'static str {
         SubscriptionProvider::Codex => "Codex",
         SubscriptionProvider::Antigravity => "Antigravity",
         SubscriptionProvider::Muse => "Muse",
+        SubscriptionProvider::Grok => "Grok",
     }
 }
 

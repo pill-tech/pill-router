@@ -2,10 +2,10 @@
 //!
 //! Each subscription account gets its own home at
 //! `<data_dir>/homes/<provider>/<account_id>/` (mode 0700). The provider's ACP
-//! server (`claude-agent-acp`, `codex-acp`, `agy_acp_server`, `muse acp`, or a
-//! configured override) runs with `HOME` and the provider config-dir variables
-//! pointed at that home and a scrubbed environment, so accounts never share
-//! credentials, caches or session state. Before spawning, the account's vault
+//! server (`claude-agent-acp`, `codex-acp`, `agy_acp_server`, `muse acp`,
+//! `grok agent stdio`, or a configured override) runs with `HOME` and the
+//! provider config-dir variables pointed at that home and a scrubbed
+//! environment, so accounts never share credentials, caches or session state. Before spawning, the account's vault
 //! credential is written into the home in the harness's own credential format
 //! (0600), together with the config files that make the harness read it.
 
@@ -29,6 +29,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::credentials::{credential_writes, replaced_since};
 use crate::error::{AccountWork, AcpError, AcpResult};
+use crate::grok;
 use crate::process::OwnedChild;
 use crate::protocol::{Message, PROTOCOL_VERSION, RequestId, RpcError, codes, methods};
 use crate::removal::{HomeWork, configured, unless_removed};
@@ -169,6 +170,7 @@ pub fn provider_env(provider: SubscriptionProvider, home: &Path) -> Vec<(&'stati
             ("MUSE_EXPERIMENTAL_ACP", one("on")),
             ("DO_NOT_TRACK", one("1")),
         ],
+        SubscriptionProvider::Grok => grok::environment(home),
     }
 }
 
@@ -259,6 +261,7 @@ pub fn credential_path(provider: SubscriptionProvider, home: &Path) -> PathBuf {
         SubscriptionProvider::ClaudeCode => home.join(".claude/.credentials.json"),
         SubscriptionProvider::Codex => home.join(".codex/auth.json"),
         SubscriptionProvider::Muse => home.join(MUSE_CREDENTIAL_FILE),
+        SubscriptionProvider::Grok => home.join(grok::CREDENTIAL_FILE),
         SubscriptionProvider::Antigravity => home.join(ANTIGRAVITY_TOKEN_FILE),
     }
 }
@@ -313,6 +316,7 @@ pub fn read_home_credential(
             access_token: SecretString::new(text),
             ..Default::default()
         },
+        SubscriptionProvider::Grok => grok::credential(&text)?,
         SubscriptionProvider::ClaudeCode => {
             let v: Value = serde_json::from_str(&text).ok()?;
             let o = v.get("claudeAiOauth")?;
@@ -463,9 +467,9 @@ pub fn materialize_credential_with(
             let body = codex_auth_json(&path, cred);
             (path, body)
         }
-        SubscriptionProvider::Muse => {
+        SubscriptionProvider::Muse | SubscriptionProvider::Grok => {
             // Device sign-in stores the CLI-written credential file verbatim.
-            let path = home.join(MUSE_CREDENTIAL_FILE);
+            let path = credential_path(provider, home);
             write_private_file(&path, cred.access_token.expose().as_bytes())?;
             return Ok(path);
         }
@@ -776,7 +780,73 @@ struct Shared {
     out_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
     /// The manager's shutdown marks (see [`AcpChild::watch_shutdown`]).
     shutdown: OnceLock<ShutdownFlag>,
+    /// Set for a Grok harness alone: what it says of its sessions' tools.
+    tools: OnceLock<ToolReports>,
 }
+
+/// How many tools each session of a Grok harness says it has. It must be none
+/// (see [`crate::grok`]).
+#[derive(Default)]
+struct ToolReports {
+    counts: Mutex<HashMap<String, usize>>,
+    /// Why the harness is over, once it is: it reports nothing any more.
+    over: OnceLock<String>,
+    news: tokio::sync::Notify,
+}
+
+impl ToolReports {
+    fn note(&self, params: &Value) {
+        let session = params.get("sessionId").and_then(Value::as_str);
+        let count = params.get("update").and_then(grok::reported_tools);
+        if let (Some(sid), Some(n)) = (session, count) {
+            self.counts.lock().insert(sid.to_string(), n);
+            self.news.notify_waiters();
+        }
+    }
+
+    /// The harness is over, for the reason its open calls fail with.
+    fn end(&self, why: &str) {
+        let _ = self.over.set(why.to_string());
+        self.news.notify_waiters();
+    }
+
+    /// `Err` when `session_id` has a tool, `None` before it said anything.
+    fn verdict(&self, session_id: &str) -> Option<Result<(), RpcError>> {
+        self.counts.lock().get(session_id).map(|n| match n {
+            0 => Ok(()),
+            _ => Err(RpcError::internal(GROK_HAS_TOOLS)),
+        })
+    }
+
+    /// The verdict, waited for up to `wait` while the harness runs: a session
+    /// that never says which tools it has is refused too.
+    async fn wait(&self, session_id: &str, wait: Duration) -> Result<(), RpcError> {
+        let said = async {
+            loop {
+                let mut news = std::pin::pin!(self.news.notified());
+                news.as_mut().enable();
+                if let Some(v) = self.verdict(session_id) {
+                    return v;
+                }
+                if let Some(why) = self.over.get() {
+                    return Err(RpcError::internal(why.clone()));
+                }
+                news.await;
+            }
+        };
+        tokio::time::timeout(wait, said)
+            .await
+            .unwrap_or_else(|_| Err(RpcError::internal(GROK_TOOLS_UNKNOWN)))
+    }
+}
+
+/// Why a Grok session is refused (see [`crate::grok`]).
+const GROK_HAS_TOOLS: &str = "the Grok CLI opened a session with tools; it is not used";
+const GROK_TOOLS_UNKNOWN: &str =
+    "the Grok CLI did not say which tools its session has; it is not used";
+/// How long a new Grok session may take to say which tools it has (it does so
+/// before it answers `session/new`).
+const GROK_TOOLS_WAIT: Duration = Duration::from_secs(10);
 
 impl Shared {
     /// With the lines its [`write_lines`] is to send.
@@ -789,6 +859,7 @@ impl Shared {
             death_reported: AtomicBool::new(false),
             out_tx: Mutex::new(Some(out_tx)),
             shutdown: OnceLock::new(),
+            tools: OnceLock::new(),
         };
         (Arc::new(shared), out_rx)
     }
@@ -870,6 +941,9 @@ impl Shared {
         for (_, tx) in failed {
             let _ = tx.send(Err(RpcError::internal(why.to_string())));
         }
+        if let Some(tools) = self.tools.get() {
+            tools.end(why);
+        }
     }
 
     async fn dispatch(&self, line: &str) {
@@ -887,6 +961,16 @@ impl Shared {
                 }
             }
             Message::Notification { method, params } => {
+                if let Some(tools) = self.tools.get() {
+                    // The CLI's own notifications, and its commands, are for
+                    // its terminal client.
+                    tools.note(&params);
+                    if method != methods::SESSION_UPDATE
+                        || params.get("update").is_some_and(grok::is_command_list)
+                    {
+                        return;
+                    }
+                }
                 let sub = params
                     .get("sessionId")
                     .and_then(Value::as_str)
@@ -895,6 +979,13 @@ impl Shared {
                     // Bounded: a slow consumer applies backpressure to the harness.
                     let _ = tx.send(ChildEvent::Notification { method, params }).await;
                 }
+            }
+            // A Grok session has nothing to ask for: no tools to approve, no
+            // files, no terminal. Refused here, no client sees it and it does
+            // not count as output of the turn.
+            Message::Request { id, method, .. } if self.tools.get().is_some() => {
+                let answer = crate::router::headless_answer(&method);
+                self.tell(Message::response(id, answer).to_line());
             }
             Message::Request { id, method, params } => {
                 let target = params
@@ -1032,6 +1123,9 @@ pub struct AcpChild {
     retired: AtomicBool,
     /// Unset for other providers (nothing to watch).
     token: OnceLock<TokenWatch>,
+    /// Who a Grok harness was started as (see
+    /// [`HarnessManager::signed_in_as_another`]).
+    signed_in_as: Option<String>,
     lifecycle: Mutex<Lifecycle>,
     /// The harness answered `session/close` with "method not found".
     close_unsupported: AtomicBool,
@@ -1085,6 +1179,9 @@ impl AcpChild {
         let stderr = child.stderr.take();
 
         let (shared, out_rx) = Shared::new();
+        if provider == SubscriptionProvider::Grok {
+            let _ = shared.tools.set(ToolReports::default());
+        }
         tokio::spawn(write_lines(shared.clone(), out_rx, stdin));
 
         // Reader: dispatch responses, notifications and agent→client requests.
@@ -1138,6 +1235,7 @@ impl AcpChild {
             agent_info: Mutex::new(Value::Null),
             retired: AtomicBool::new(false),
             token: OnceLock::new(),
+            signed_in_as: grok_identity(provider, home),
             lifecycle: Mutex::new(Lifecycle {
                 active_sessions: 0,
                 sessions_opened: 0,
@@ -1335,6 +1433,10 @@ impl AcpChild {
                 Some(timeout),
             )
             .await;
+        if let Some(tools) = self.shared.tools.get() {
+            tools.counts.lock().remove(child_sid);
+            grok::forget_session(&self.home, child_sid);
+        }
         match r {
             Ok(_) => CloseOutcome::Closed,
             Err(e) if e.code == RESOURCE_NOT_FOUND || e.code == codes::SESSION_NOT_FOUND => {
@@ -1427,8 +1529,65 @@ impl AcpChild {
         self.agent_info.lock().clone()
     }
 
+    /// `session/new`. A Grok session is opened without tools, and refused
+    /// (and closed again) unless it says it has none (see [`crate::grok`]).
+    pub async fn new_session(&self, mut params: Value) -> Result<Value, RpcError> {
+        let Some(tools) = self.shared.tools.get() else {
+            return self.request(methods::SESSION_NEW, params, None).await;
+        };
+        grok::harden_session(&mut params);
+        let created = self.request(methods::SESSION_NEW, params, None).await?;
+        let Some(sid) = created.get("sessionId").and_then(Value::as_str) else {
+            return Ok(created);
+        };
+        if let Err(e) = tools.wait(sid, GROK_TOOLS_WAIT).await {
+            tracing::warn!(account = %self.account_id, error = %e, "refused a Grok session");
+            self.close_session(sid).await;
+            return Err(e);
+        }
+        Ok(created)
+    }
+
+    /// `session/prompt`. Its first poll queues it, as [`AcpChild::request`]'s
+    /// does. A Grok session gets it as plain text, and none at all once it
+    /// has come by a tool.
+    pub async fn prompt(&self, mut params: Value) -> Result<Value, RpcError> {
+        let Some(tools) = self.shared.tools.get() else {
+            return self.request(methods::SESSION_PROMPT, params, None).await;
+        };
+        let sid = params.get("sessionId").and_then(Value::as_str);
+        tools
+            .verdict(sid.unwrap_or_default())
+            .unwrap_or_else(|| Err(RpcError::internal(GROK_TOOLS_UNKNOWN)))?;
+        let model = params
+            .pointer("/_meta/model")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Some(Value::Array(blocks)) = params.get_mut("prompt").map(Value::take) {
+            params["prompt"] = Value::Array(grok::plain_prompt(blocks));
+        }
+        self.send(methods::SESSION_PROMPT, params, None)
+            .await
+            .map_err(|e| grok::plain_error(e, model.as_deref()))
+    }
+
     /// Send a request and await its response.
     pub async fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value, RpcError> {
+        let answer = self.send(method, params, timeout).await;
+        match self.provider {
+            SubscriptionProvider::Grok => answer.map_err(|e| grok::plain_error(e, None)),
+            _ => answer,
+        }
+    }
+
+    /// [`AcpChild::request`] with the harness's error as it came, not put in
+    /// the router's words.
+    pub(crate) async fn send(
         &self,
         method: &str,
         params: Value,
@@ -1544,6 +1703,9 @@ impl AcpChild {
             )
             .await
             .map_err(|e| AcpError::Harness(format!("initialize failed: {e}")))?;
+        if self.provider == SubscriptionProvider::Grok {
+            grok::check_version(&result).map_err(AcpError::Harness)?;
+        }
         // Antigravity answers prompts only after its personal OAuth method is
         // selected; it reads the token materialized in the home.
         if offers_auth_method(self.provider, &result) {
@@ -1569,10 +1731,12 @@ impl AcpChild {
 /// their user notices, e.g. "Fast mode turned off" or a Codex warning, as
 /// `notice` updates once declared, never as reply text): Antigravity's and
 /// Muse's banners are read from assistant text (quota, verification), so
-/// they are never told to send notices instead.
+/// they are never told to send notices instead. Grok's sessions have no
+/// tools, so it is offered no files either.
 pub fn client_capabilities(provider: SubscriptionProvider) -> Value {
+    let files = provider != SubscriptionProvider::Grok;
     let mut caps = json!({
-        "fs": {"readTextFile": true, "writeTextFile": true},
+        "fs": {"readTextFile": files, "writeTextFile": files},
         "terminal": false
     });
     if matches!(
@@ -1619,6 +1783,15 @@ fn offers_auth_method(provider: SubscriptionProvider, init: &Value) -> bool {
                 m.iter()
                     .any(|x| x.get("id").and_then(Value::as_str) == Some(ANTIGRAVITY_AUTH_METHOD))
             })
+}
+
+/// Whose sign-in is in a Grok account's `home` (`None` for other providers,
+/// and while signed out): see [`grok::identity`].
+fn grok_identity(provider: SubscriptionProvider, home: &Path) -> Option<String> {
+    if provider != SubscriptionProvider::Grok {
+        return None;
+    }
+    grok::identity(&std::fs::read_to_string(home.join(grok::CREDENTIAL_FILE)).ok()?)
 }
 
 /// Connect and request timeout of the pre-spawn Antigravity token renewal.
@@ -2144,6 +2317,7 @@ impl HarnessManager {
                     write_antigravity_settings(&home)?;
                     create_private_dir(&home.join(ANTIGRAVITY_TMP_DIR))?;
                 }
+                SubscriptionProvider::Grok => grok::write_settings(&home)?,
                 SubscriptionProvider::Muse => {}
             }
             crate::credentials::reconcile_in_turn(
@@ -2308,6 +2482,7 @@ impl HarnessManager {
         self.refuse_if_shutting_down()?;
         if let Some(c) = self.live(&account.id)
             && !c.token_expiring()
+            && !Self::signed_in_as_another(&c)
         {
             return Ok(c);
         }
@@ -2325,6 +2500,13 @@ impl HarnessManager {
         let lock = self.init_lock(&account.id);
         let _guard = lock.lock().await;
         self.refuse_if_shutting_down()?;
+        if let Some(c) = self.live(&account.id)
+            && Self::signed_in_as_another(&c)
+        {
+            // Its open sessions end on it; new ones get the new sign-in.
+            self.drain(&account.id, &c);
+            self.retire_unused(&account.id, &c, "signed in again").await;
+        }
         if let Some(c) = self.live(&account.id) {
             if !c.token_expiring() || !c.try_retire() {
                 return Ok(c);
@@ -2400,6 +2582,34 @@ impl HarnessManager {
             return Err(AcpError::removed(&account.id, AccountWork::HarnessStart));
         }
         Ok(child)
+    }
+
+    /// Whether a Grok harness was started on another sign-in than its home
+    /// holds now: the account was signed in again as someone else, for the
+    /// first time, or out. (A sign-in of the same person needs no restart:
+    /// the CLI reads its own file again.)
+    fn signed_in_as_another(c: &AcpChild) -> bool {
+        c.provider == SubscriptionProvider::Grok
+            && c.signed_in_as != grok_identity(c.provider, &c.home)
+    }
+
+    /// Store what an ACP-only provider's CLI has made of its sign-in since
+    /// (it renews its own tokens) in the vault. Nothing for an account that
+    /// has left the config.
+    pub fn save_home_credential(&self, account: &AccountConfig) -> AcpResult<()> {
+        let home = self.home(account.provider, &account.id);
+        unless_removed(&self.config, &account.id, |_| {
+            crate::credentials::reconcile_in_turn(
+                &self.db,
+                &self.vault,
+                account.provider,
+                &account.id,
+                &home,
+                None,
+            )
+        })
+        .transpose()?;
+        Ok(())
     }
 
     fn refuse_if_shutting_down(&self) -> AcpResult<()> {

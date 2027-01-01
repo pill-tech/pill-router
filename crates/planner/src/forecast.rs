@@ -278,6 +278,9 @@ pub struct SwimlaneEvent {
     pub wasted_pct: f64,
     pub wasted_usd: f64,
     pub calibrated: bool,
+    /// See [`AccountSwimlane::monthly`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub monthly: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -297,6 +300,10 @@ pub struct AccountSwimlane {
     /// Its windows here are estimated (a Workspace Team seat).
     #[serde(default, skip_serializing_if = "is_false")]
     pub estimated: bool,
+    /// The plan is metered by the month: its long window (`reset_7d`,
+    /// `exhaust_7d`, `week_spent`, `week_left_pct`) is a month, not a week.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub monthly: bool,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -316,6 +323,9 @@ pub struct ForecastUnlock {
     pub wasted_pct: f64,
     pub wasted_usd: f64,
     pub calibrated: bool,
+    /// See [`AccountSwimlane::monthly`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub monthly: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1433,6 +1443,7 @@ fn detailed_forecast_of(
             } else {
                 vec![None]
             };
+        let monthly = sa.primary_weeks().any(Window::is_month);
         for tag in tags {
             let g = tag.or(group);
             let mut segments: Vec<SwimlaneSegment> = Vec::new();
@@ -1475,6 +1486,7 @@ fn detailed_forecast_of(
                     None
                 },
                 estimated: input.is_estimated(&sa.id) && reads_gemini_lane(g),
+                monthly,
             });
         }
     }
@@ -1590,6 +1602,7 @@ fn detailed_forecast_of(
             wasted_pct: if weekly { r1(unused_pct / n) } else { 0.0 },
             wasted_usd: if weekly { r2(unused_usd) } else { 0.0 },
             calibrated: m.calibrated,
+            monthly: false,
         });
     }
 
@@ -1634,6 +1647,7 @@ fn detailed_forecast_of(
                 wasted_pct: pct(wasted).min(100.0),
                 wasted_usd: r2(wasted),
                 calibrated: meta[ai].calibrated,
+                monthly: false,
             });
         }
     }
@@ -1678,6 +1692,7 @@ fn detailed_forecast_of(
                 },
                 wasted_usd: r2(wasted),
                 calibrated: meta[ai].calibrated,
+                monthly: false,
             });
         }
     }
@@ -1711,6 +1726,7 @@ fn detailed_forecast_of(
                             wasted_pct: 0.0,
                             wasted_usd: 0.0,
                             calibrated: meta[ai].calibrated,
+                            monthly: false,
                         });
                     }
                 }
@@ -1718,6 +1734,9 @@ fn detailed_forecast_of(
         }
     }
     for s in &mut swimlanes {
+        for e in &mut s.events {
+            e.monthly = s.monthly;
+        }
         s.events
             .sort_by(|a, b| a.at.cmp(&b.at).then(a.kind.cmp(&b.kind)));
     }
@@ -1763,6 +1782,7 @@ fn detailed_forecast_of(
                     wasted_pct: e.wasted_pct,
                     wasted_usd: e.wasted_usd,
                     calibrated: e.calibrated,
+                    monthly: e.monthly,
                 })
         })
         .collect();

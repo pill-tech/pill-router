@@ -56,7 +56,7 @@ describe("Accounts", () => {
   test("every provider opens as a collapsed Wall; List shows its flat rows", async () => {
     render(<Accounts />)
     const claude = await screen.findByRole("region", { name: "Claude Code" })
-    for (const name of ["Claude Code", "Codex", "Antigravity (Gemini)", "Antigravity (Third-party models)", "Muse"]) {
+    for (const name of ["Claude Code", "Codex", "Antigravity (Gemini)", "Antigravity (Third-party models)", "Muse", "Grok"]) {
       const block = screen.getByRole("region", { name })
       expect(within(within(block).getByRole("radiogroup", { name: `${name} layout` })).getByRole("radio", { name: "Wall" })).toBeChecked()
       expect(block.querySelector(".wall")).not.toBeNull()

@@ -269,7 +269,7 @@ describe("Re-sign-in", () => {
 describe("Sign-in readiness", () => {
   test("GET /api/accounts/signin/providers reports readiness without secrets", async () => {
     const r = await demoFetch<SigninProviders>("GET", "/api/accounts/signin/providers")
-    expect(r.providers.map((p) => p.provider)).toEqual(["claude_code", "codex", "antigravity", "muse"])
+    expect(r.providers.map((p) => p.provider)).toEqual(["claude_code", "codex", "antigravity", "muse", "grok"])
     const ag = r.providers.find((p) => p.provider === "antigravity")!
     expect(ag).toMatchObject({
       kind: "oauth_url",
@@ -279,6 +279,7 @@ describe("Sign-in readiness", () => {
     })
     expect(r.providers.find((p) => p.provider === "claude_code")).toMatchObject({ ready: true, missing: [] })
     expect(r.providers.find((p) => p.provider === "muse")).toMatchObject({ kind: "device_code", ready: true })
+    expect(r.providers.find((p) => p.provider === "grok")).toMatchObject({ kind: "device_code", ready: true })
     await expect(demoFetch("POST", "/api/accounts/signin/start", { provider: "antigravity", label: "x" })).rejects.toThrow(/OAuth client/)
   })
 
