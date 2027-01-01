@@ -43,7 +43,8 @@ pub use poll_loop::{
     backfill_plan_tiers_from_vault,
 };
 pub(crate) use poll_loop::{
-    persist_plan_tiers, plan_tier_change, record_unless_removed, removed_during_poll,
+    persist_plan_tiers, plan_tier_change, record_polled_models, record_unless_removed,
+    removed_during_poll,
 };
 pub use redeem::{
     ANTHROPIC_PROFILE_PATH, AnthropicRedeemer, OPENAI_REDEEM_PATH, OpenAiRedeemer,

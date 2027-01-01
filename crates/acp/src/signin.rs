@@ -26,6 +26,7 @@
 
 use base64::Engine;
 use chrono::{DateTime, Duration, Utc};
+use pill_router_core::catalog::DiscoveredSourceKind;
 use pill_router_core::config::{AccountConfig, SigninConfig, SigninProviderConfig};
 use pill_router_core::netguard::{Destination, OutboundClient, error_text};
 use pill_router_core::routing::{ModelPoolRouter, account_key};
@@ -52,7 +53,7 @@ use crate::grok;
 use crate::harness::{DEFAULT_ACCESS_TOKEN_SECS, TERMINATE_GRACE, account_home, read_capped_line};
 use crate::pollers::{
     META_ORG_REF, PollerRegistry, QuotaPoller, apply_poll_result_at, persist_plan_tiers,
-    plan_tier_change, record_unless_removed,
+    plan_tier_change, record_polled_models, record_unless_removed,
 };
 use crate::removal::{HomeWork, configured, create_new_home, in_use, unless_removed};
 use crate::util::create_private_dir;
@@ -1897,6 +1898,26 @@ impl SigninManager {
                     // Written with the label the account has now (a rename
                     // during the probe wins over the snapshot).
                     status = self.record_signed_in(&account, |live| {
+                        // A new Grok account's models are listed from here
+                        // on, not from the next poll.
+                        let listed = || {
+                            let rows = self.pool.catalog().discovered();
+                            // An API provider may have the same id.
+                            rows.iter().any(|m| {
+                                m.source_kind == DiscoveredSourceKind::Subscription
+                                    && m.source_id == live.id
+                            })
+                        };
+                        if provider == SubscriptionProvider::Grok && !listed() {
+                            record_polled_models(
+                                &self.config,
+                                &self.pool,
+                                &self.db,
+                                live,
+                                &r,
+                                poll_started_at,
+                            );
+                        }
                         apply_poll_result_at(&self.pool, &self.db, live, &r, Some(poll_started_at))
                     })??;
                     // E.g. an Antigravity account without a Cloud Code project.

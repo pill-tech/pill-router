@@ -7576,6 +7576,16 @@ impl<'a> Engine<'a> {
                         &message,
                     )));
                 }
+                // The provider refused the request itself: answered like such
+                // a refusal inside an HTTP stream, with no other target tried.
+                if kind == ErrorKind::Invalid {
+                    self.record_rejection(&target, kind, None, &message);
+                    return Ok(Outcome::Client(self.invalid_request(
+                        None,
+                        &message,
+                        self.client(),
+                    )));
+                }
                 let t = if kind == ErrorKind::Transient {
                     self.harness_failure_target(&target)
                 } else {

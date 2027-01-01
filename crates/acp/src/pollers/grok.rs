@@ -29,9 +29,11 @@ use pill_router_core::config::AccountConfig;
 use pill_router_core::quota::{AccountQuota, BucketKey, BucketKind, QuotaBucket};
 use pill_router_core::{OAuthCredential, SubscriptionProvider};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::Instant;
 
 use super::{
     ListedModels, MODELS_NEED_SIGNIN, MODELS_NONE_LISTED, PollError, PollResult, QuotaPoller,
@@ -50,6 +52,11 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long after a refused usage request the sign-in is looked at again. The
 /// CLI was seen to renew its token, or to give the sign-in up, within 5 s.
 const SECOND_LOOK_AFTER: Duration = Duration::from_secs(6);
+
+/// How long a CLI is given to answer with its account's models (its own
+/// request for them times out after 5 s), and how often it is asked.
+const MODELS_WAIT: Duration = Duration::from_secs(6);
+const MODELS_ASK_EVERY: Duration = Duration::from_millis(250);
 
 /// Parse a `_x.ai/billing` reply.
 pub fn parse_grok_billing(v: &Value) -> PollResult {
@@ -117,18 +124,22 @@ fn window(config: &Value) -> Option<QuotaBucket> {
     })
 }
 
+/// The models of a `_x.ai/models/list` reply, as the CLI lists them.
+fn answered(v: &Value) -> impl Iterator<Item = &Value> {
+    v.pointer("/result/availableModels")
+        .or_else(|| v.get("availableModels"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+}
+
 /// Parse a `_x.ai/models/list` reply (`{result: {availableModels}}`): each
 /// model with its context window and efforts. Models that only run under
 /// another agent profile of the CLI cannot serve a router session and are
 /// left out.
 pub fn parse_grok_models(v: &Value) -> Vec<DiscoveredEntry> {
-    let list = v
-        .pointer("/result/availableModels")
-        .or_else(|| v.get("availableModels"));
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-    list.and_then(Value::as_array)
-        .into_iter()
-        .flatten()
+    answered(v)
         .filter_map(|m| {
             let meta = m.get("_meta").unwrap_or(&Value::Null);
             let own = text(meta, "agentType").is_none_or(|a| a.starts_with("grok-build"));
@@ -154,23 +165,50 @@ pub fn parse_grok_models(v: &Value) -> Vec<DiscoveredEntry> {
         .collect()
 }
 
-/// `models` without those the CLI only has built in: when it could not read
-/// the account's list, it offers its built-in models in its place. The lists
-/// it did read are in `models_cache.json`; without that file there was none.
-fn only_fetched(home: &Path, models: Vec<DiscoveredEntry>) -> Vec<DiscoveredEntry> {
-    let cache = home.join(STATE_DIR).join("models_cache.json");
-    let Ok(text) = std::fs::read_to_string(cache) else {
-        return Vec::new();
-    };
-    let cache: Value = serde_json::from_str(&text).unwrap_or_default();
-    match cache.get("models").and_then(Value::as_object) {
-        Some(fetched) => models
-            .into_iter()
-            .filter(|m| fetched.contains_key(&m.model_id))
-            .collect(),
-        // Written another way by a later CLI: a list was read all the same.
-        None => models,
+/// What the CLI keeps of the account's own models, in `models_cache.json`.
+enum ModelsCache {
+    /// No list was read yet: there is no file, or not a whole one.
+    Unread,
+    /// The models of the list it read, by id.
+    Listed(serde_json::Map<String, Value>),
+    /// Written another way by a later CLI: a list was read all the same.
+    Other,
+}
+
+impl ModelsCache {
+    fn read(home: &Path) -> Self {
+        let path = home.join(STATE_DIR).join("models_cache.json");
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        match serde_json::from_str::<Value>(&text) {
+            Err(_) => Self::Unread,
+            Ok(mut v) => match v.get_mut("models").map(Value::take) {
+                Some(Value::Object(models)) => Self::Listed(models),
+                _ => Self::Other,
+            },
+        }
     }
+
+    /// `models` without those the CLI only has built in: when it could not
+    /// read the account's list, it offers its built-in models in its place.
+    fn only_fetched(&self, models: Vec<DiscoveredEntry>) -> Vec<DiscoveredEntry> {
+        match self {
+            Self::Unread => Vec::new(),
+            Self::Listed(fetched) => models
+                .into_iter()
+                .filter(|m| fetched.contains_key(&m.model_id))
+                .collect(),
+            Self::Other => models,
+        }
+    }
+}
+
+/// Whether a model list `answer` holds every model in `ids`, those
+/// [`parse_grok_models`] leaves out included.
+fn holds_all(answer: &Value, ids: &serde_json::Map<String, Value>) -> bool {
+    let held: HashSet<&str> = answered(answer)
+        .filter_map(|m| m.get("modelId").and_then(Value::as_str))
+        .collect();
+    ids.keys().all(|id| held.contains(id.as_str()))
 }
 
 pub struct GrokPoller {
@@ -242,11 +280,48 @@ impl GrokPoller {
         }
     }
 
-    async fn models(&self, child: &AcpChild) -> Result<Vec<DiscoveredEntry>, PollError> {
-        let v = ask(child, "_x.ai/models/list")
+    /// The account's models. A CLI answers with its built-in ones until it has
+    /// read the account's, and it writes those to its file a moment before its
+    /// answer changes: an answer without every model of the file is asked for
+    /// again, for [`MODELS_WAIT`] at most, and only once for an account whose
+    /// answer never holds them all.
+    async fn models(&self, child: &Arc<AcpChild>) -> Result<Vec<DiscoveredEntry>, PollError> {
+        let list = "_x.ai/models/list";
+        let was_read = !matches!(ModelsCache::read(child.home()), ModelsCache::Unread);
+        let first = ask(child, list)
             .await
             .map_err(|e| failed("model list", e))?;
-        Ok(only_fetched(child.home(), parse_grok_models(&v)))
+        let mut answer = first.clone();
+        let waits = !self.harness.models_unread(child.account_id());
+        let deadline = Instant::now() + MODELS_WAIT;
+        loop {
+            let cache = ModelsCache::read(child.home());
+            // Looked at after the file: once the CLI has ended, its home may
+            // be that of an account added again under the same id.
+            if !child.is_alive() {
+                return Err(PollError::Other(
+                    "the Grok CLI ended while its models were read".into(),
+                ));
+            }
+            let read = match &cache {
+                ModelsCache::Unread => false,
+                ModelsCache::Listed(ids) => holds_all(&answer, ids),
+                // It does not say which ones to expect.
+                ModelsCache::Other => was_read || answer != first,
+            };
+            let now = Instant::now();
+            if read || !waits || now >= deadline {
+                self.harness.note_models_read(child, read);
+                return Ok(cache.only_fetched(parse_grok_models(&answer)));
+            }
+            tokio::time::sleep_until(deadline.min(now + MODELS_ASK_EVERY)).await;
+            if !matches!(cache, ModelsCache::Unread)
+                && Instant::now() < deadline
+                && let Ok(Ok(v)) = tokio::time::timeout_at(deadline, ask(child, list)).await
+            {
+                answer = v;
+            }
+        }
     }
 }
 
@@ -292,8 +367,13 @@ impl QuotaPoller for GrokPoller {
                 None => return Err(failed("usage", plain_error(e, None))),
             },
         };
-        // Usage counts without them; the next poll asks again.
-        r.models = self.models(&child).await.ok().filter(|m| !m.is_empty());
+        match self.models(&child).await {
+            Ok(models) => r.models = Some(models).filter(|m| !m.is_empty()),
+            // The account may have been removed, and added again, meanwhile.
+            Err(e) if !child.is_alive() => return Err(e),
+            // Usage counts without them; the next poll asks again.
+            Err(_) => {}
+        }
         Ok(r)
     }
 
@@ -478,16 +558,36 @@ mod tests {
     #[test]
     fn built_in_models_are_not_the_accounts() {
         let home = tempfile::tempdir().unwrap();
-        let models = || parse_grok_models(&listed());
-        assert!(only_fetched(home.path(), models()).is_empty());
+        let kept = || {
+            let models = parse_grok_models(&listed());
+            let kept = ModelsCache::read(home.path()).only_fetched(models);
+            kept.into_iter().map(|m| m.model_id).collect::<Vec<_>>()
+        };
+        let none: [&str; 0] = [];
+        assert_eq!(kept(), none);
         let state = home.path().join(STATE_DIR);
         std::fs::create_dir_all(&state).unwrap();
         let cache = state.join("models_cache.json");
-        std::fs::write(&cache, r#"{"models": {"grok-9": {}}}"#).unwrap();
-        let kept = only_fetched(home.path(), models());
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].model_id, "grok-9");
-        std::fs::write(&cache, r#"{"v2": []}"#).unwrap();
-        assert_eq!(only_fetched(home.path(), models()).len(), 3);
+        let whole = r#"{"models": {"grok-9": {}}}"#;
+        std::fs::write(&cache, whole).unwrap();
+        assert_eq!(kept(), ["grok-9"]);
+        // Still being written.
+        for written in 0..whole.len() {
+            std::fs::write(&cache, &whole[..written]).unwrap();
+            assert_eq!(kept(), none, "{written}");
+        }
+        for other in [r#"{"v2": []}"#, r#"{"models": []}"#, "[]"] {
+            std::fs::write(&cache, other).unwrap();
+            assert_eq!(kept().len(), 3, "{other}");
+        }
+    }
+
+    /// The reply lists one that the router leaves out.
+    #[test]
+    fn an_answer_is_held_against_the_file_as_the_cli_gave_it() {
+        let holds = |ids: Value| holds_all(&listed(), ids.as_object().unwrap());
+        assert!(holds(json!({"grok-9": {}, "grok-9-other": {}})));
+        assert!(holds(json!({})));
+        assert!(!holds(json!({"grok-9": {}, "grok-10": {}})));
     }
 }

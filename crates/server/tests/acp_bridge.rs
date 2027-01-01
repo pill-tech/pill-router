@@ -1980,3 +1980,20 @@ async fn a_v1_request_opens_a_session_without_tools_attachments_memory_or_transc
         }}})
     );
 }
+
+/// Only a Grok session is given the system text as rules: this harness gets
+/// it where it always did.
+#[tokio::test]
+async fn a_system_prompt_stays_in_the_prompt_of_another_harness() {
+    let h = acp_harness().await;
+    let body = json!({"model": "claude-opus-5-5", "messages": [
+        {"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"}]});
+    let r = send(&h.app, json_req("POST", "/v1/chat/completions", body, &[])).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text);
+    let opened = recorded(&h, "mock-session-new.jsonl");
+    assert!(opened[0]["_meta"].get("rules").is_none(), "{}", opened[0]);
+    assert_eq!(
+        recorded(&h, "mock-prompts.jsonl"),
+        [json!([{"type": "text", "text": "<system>\nbe brief\n</system>\n\nhi\n"}])]
+    );
+}

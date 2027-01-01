@@ -501,6 +501,10 @@ pub enum PromptEvent {
         /// The account's sign-in was refused (Grok; already flagged).
         #[serde(default)]
         needs_signin: bool,
+        /// The provider refused the prompt itself (Grok): it says nothing of
+        /// the account, and no other would answer.
+        #[serde(default)]
+        refused: bool,
     },
     /// The caller left so much of the reply unread, or left it for so long,
     /// that the router gave up on it: the updates before this are not the
@@ -548,6 +552,7 @@ impl PromptEvents {
                 lock_kind: None,
                 resets_at: None,
                 needs_signin: false,
+                refused: false,
             }));
         }
         if let Poll::Ready(Some(update)) = self.updates.poll_value(cx) {
@@ -1034,6 +1039,9 @@ struct RoutedSession {
     /// Grok session through the option it offers for it; other harnesses
     /// choose their own.
     effort: Option<String>,
+    /// The request's system text, which each Grok session opened for it gets
+    /// as its rules. Never logged.
+    rules: Option<String>,
     /// The speed the current harness session runs at (when one was asked).
     speed_used: Mutex<Option<&'static str>>,
     /// Completed turns (user text, assistant text) for failover replay.
@@ -1733,6 +1741,7 @@ impl AcpRouter {
                             headless: false,
                             speed: None,
                             effort: None,
+                            rules: None,
                         },
                     )
                     .await
@@ -2085,6 +2094,7 @@ impl AcpRouter {
             headless: opts.headless,
             speed: opts.speed,
             effort: opts.effort,
+            rules: opts.rules,
             speed_used: Mutex::new(None),
             history: Mutex::new(Vec::new()),
             turn_text: Mutex::new(String::new()),
@@ -3071,11 +3081,14 @@ impl AcpRouter {
             // When the harness was asked: a model exclusion its offer would
             // lift must be older than the offer.
             let asked_at = self.pool.now();
-            let meta = if session.headless {
+            let mut meta = if session.headless {
                 headless_session_meta(account.provider, Some(&session.model))
             } else {
                 json!({"model": session.model})
             };
+            if grok && let Some(rules) = &session.rules {
+                meta["rules"] = json!(rules);
+            }
             let created = tokio::time::timeout(
                 SESSION_NEW_TIMEOUT,
                 child.new_session(json!({
@@ -3871,6 +3884,7 @@ impl AcpRouter {
                     headless: true,
                     speed: None,
                     effort: None,
+                    rules: None,
                 },
             )
             .await?;
@@ -3930,7 +3944,7 @@ impl AcpRouter {
     ) -> AcpResult<(PromptEvents, Option<&'static str>)> {
         let wishes = TurnWishes {
             speed,
-            effort: None,
+            ..Default::default()
         };
         self.run_prompt_on_account_as_wished(account_id, model, requested_model, wishes, prompt)
             .await
@@ -4064,6 +4078,7 @@ impl AcpRouter {
                     headless: true,
                     speed: wishes.speed,
                     effort: wishes.effort,
+                    rules: wishes.rules,
                 },
                 VecDeque::from([cand]),
                 true,
@@ -4345,6 +4360,8 @@ struct SessionOpts {
     speed: Option<&'static str>,
     /// The reasoning effort the caller asked for (`None`: none).
     effort: Option<String>,
+    /// See [`TurnWishes::rules`].
+    rules: Option<String>,
 }
 
 /// How the caller of a one-shot prompt wants its turn run.
@@ -4355,6 +4372,10 @@ pub struct TurnWishes {
     /// The reasoning effort. Only a Grok session has it set: the one asked
     /// for, or the nearest it offers.
     pub effort: Option<String>,
+    /// The request's system text, for a Grok session's `_meta.rules`: its
+    /// model takes instructions inside a prompt for an injection. Any other
+    /// harness is never told it, so there it belongs in the prompt.
+    pub rules: Option<String>,
 }
 
 /// The error a pinned session gets when its account needs verification: a
@@ -4425,6 +4446,7 @@ impl TurnResult {
                     lock_kind,
                     resets_at: e.resets_at(),
                     needs_signin: e.code == codes::SIGNIN_REQUIRED,
+                    refused: e.code == codes::REQUEST_REFUSED,
                     message: e.message,
                 }
             }
@@ -4910,6 +4932,7 @@ mod tests {
             headless: false,
             speed: None,
             effort: None,
+            rules: None,
             speed_used: Mutex::new(None),
             history: Mutex::new(Vec::new()),
             turn_text: Mutex::new(String::new()),

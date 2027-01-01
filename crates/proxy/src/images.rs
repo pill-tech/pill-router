@@ -1737,6 +1737,26 @@ pub async fn handle_images(
                                 stream_err = Some(HarnessFailure::Failed(message));
                                 break;
                             }
+                            Ok(StreamEvent::Error {
+                                kind: ErrorKind::Invalid,
+                                message,
+                            }) => {
+                                // The provider refused the prompt itself, as
+                                // it would on every account.
+                                upstream_error(
+                                    state,
+                                    error_caller,
+                                    &plan.model,
+                                    &key,
+                                    None,
+                                    &message,
+                                );
+                                if images.is_empty() {
+                                    return policy_refusal(&message);
+                                }
+                                stream_err = Some(HarnessFailure::Failed(message));
+                                break;
+                            }
                             Ok(StreamEvent::Error { message, .. }) => {
                                 if shutdown_cuts(state, true, &message) {
                                     cut = Some(message);

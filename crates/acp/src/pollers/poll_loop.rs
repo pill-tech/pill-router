@@ -714,6 +714,60 @@ pub struct PollerLoop {
     antigravity_slots: Arc<tokio::sync::Semaphore>,
 }
 
+/// Record the models a poll listed (Antigravity's `fetchAvailableModels`)
+/// in the catalog for `account`, replacing its earlier poll rows, and the
+/// models its probe's `session/new` offered as passive rows (added or
+/// refreshed only; ids the provider's passive filter rejects are not
+/// stored, but still lift exclusions). A poll that listed none changes nothing. What was
+/// recorded lifts the account's learned exclusions of those models that
+/// predate `poll_started_at`.
+pub(crate) fn record_polled_models(
+    config: &ConfigStore,
+    pool: &ModelPoolRouter,
+    db: &Database,
+    account: &AccountConfig,
+    r: &PollResult,
+    poll_started_at: DateTime<Utc>,
+) {
+    let fetched = r.models.as_ref().filter(|m| !m.is_empty());
+    if (fetched.is_none() && r.offered_models.is_empty()) || !config.current().catalog.enabled {
+        return;
+    }
+    let catalog = pool.catalog();
+    let kind = pill_router_core::catalog::DiscoveredSourceKind::Subscription;
+    let now = pool.now();
+    let mut recorded: Vec<&str> = Vec::new();
+    if let Some(models) = fetched {
+        match catalog.replace_discovery(db, kind, &account.id, models.clone(), now) {
+            Ok(_) => recorded.extend(models.iter().map(|m| m.model_id.as_str())),
+            Err(e) => {
+                tracing::warn!(account = %account.id, error = %e, "could not record polled models")
+            }
+        }
+    }
+    let offered: Vec<_> = r
+        .offered_models
+        .iter()
+        .filter(|m| pill_router_core::catalog::passive_model_id_ok(account.provider, &m.model_id))
+        .cloned()
+        .collect();
+    if offered.is_empty() {
+        // Nothing to store, but the offer still lifts exclusions.
+        recorded.extend(r.offered_models.iter().map(|m| m.model_id.as_str()));
+    } else {
+        match catalog.upsert_discovery(db, kind, &account.id, offered, now) {
+            Ok(_) => recorded.extend(r.offered_models.iter().map(|m| m.model_id.as_str())),
+            Err(e) => {
+                tracing::warn!(account = %account.id, error = %e, "could not record the models a probe was offered")
+            }
+        }
+    }
+    if !recorded.is_empty() {
+        let cfg = config.current();
+        pool.lift_listed_exclusions(&cfg, &account.id, recorded, poll_started_at);
+    }
+}
+
 impl PollerLoop {
     pub fn new(
         config: ConfigStore,
@@ -886,63 +940,6 @@ impl PollerLoop {
         poller.list_models(account, cred.as_ref(), quota).await
     }
 
-    /// Record the models a poll listed (Antigravity's `fetchAvailableModels`)
-    /// in the catalog for `account`, replacing its earlier poll rows, and the
-    /// models its probe's `session/new` offered as passive rows (added or
-    /// refreshed only; ids the provider's passive filter rejects are not
-    /// stored, but still lift exclusions). A poll that listed none changes nothing. What was
-    /// recorded lifts the account's learned exclusions of those models that
-    /// predate `poll_started_at`.
-    fn record_polled_models(
-        &self,
-        account: &AccountConfig,
-        r: &PollResult,
-        poll_started_at: DateTime<Utc>,
-    ) {
-        let fetched = r.models.as_ref().filter(|m| !m.is_empty());
-        if (fetched.is_none() && r.offered_models.is_empty())
-            || !self.config.current().catalog.enabled
-        {
-            return;
-        }
-        let catalog = self.pool.catalog();
-        let kind = pill_router_core::catalog::DiscoveredSourceKind::Subscription;
-        let now = self.pool.now();
-        let mut recorded: Vec<&str> = Vec::new();
-        if let Some(models) = fetched {
-            match catalog.replace_discovery(&self.db, kind, &account.id, models.clone(), now) {
-                Ok(_) => recorded.extend(models.iter().map(|m| m.model_id.as_str())),
-                Err(e) => {
-                    tracing::warn!(account = %account.id, error = %e, "could not record polled models")
-                }
-            }
-        }
-        let offered: Vec<_> = r
-            .offered_models
-            .iter()
-            .filter(|m| {
-                pill_router_core::catalog::passive_model_id_ok(account.provider, &m.model_id)
-            })
-            .cloned()
-            .collect();
-        if offered.is_empty() {
-            // Nothing to store, but the offer still lifts exclusions.
-            recorded.extend(r.offered_models.iter().map(|m| m.model_id.as_str()));
-        } else {
-            match catalog.upsert_discovery(&self.db, kind, &account.id, offered, now) {
-                Ok(_) => recorded.extend(r.offered_models.iter().map(|m| m.model_id.as_str())),
-                Err(e) => {
-                    tracing::warn!(account = %account.id, error = %e, "could not record the models a probe was offered")
-                }
-            }
-        }
-        if !recorded.is_empty() {
-            let cfg = self.config.current();
-            self.pool
-                .lift_listed_exclusions(&cfg, &account.id, recorded, poll_started_at);
-        }
-    }
-
     /// Run the provider poller, refreshing and retrying once on a rejected token.
     async fn run_poller(
         &self,
@@ -1082,7 +1079,14 @@ impl PollerLoop {
         let recorded = record_unless_removed(&self.config, account, |account| match result {
             Ok(r) => {
                 if !r.needs_signin {
-                    self.record_polled_models(account, &r, poll_started_at);
+                    record_polled_models(
+                        &self.config,
+                        &self.pool,
+                        &self.db,
+                        account,
+                        &r,
+                        poll_started_at,
+                    );
                 }
                 match apply_poll_result_at(&self.pool, &self.db, account, &r, Some(poll_started_at))
                 {
