@@ -42,6 +42,11 @@ pub trait Decoder: Send {
     fn stop_holding(&mut self) -> Vec<StreamEvent> {
         Vec::new()
     }
+    /// The `data` of each Anthropic `redacted_thinking` block read since the
+    /// last call. No event carries it: only its producer is recorded.
+    fn take_redacted(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Encodes neutral events into a client-dialect SSE stream.
@@ -72,6 +77,19 @@ pub fn decode_json(dialect: ApiDialect, body: &Value) -> Vec<StreamEvent> {
         ApiDialect::OpenaiResponses => openai_responses::decode_json(body),
         ApiDialect::GeminiNative => gemini::decode_json(body),
     }
+}
+
+/// [`Decoder::take_redacted`] for a complete (non-stream) JSON body.
+pub(crate) fn redacted_in_json(dialect: ApiDialect, body: &Value) -> Vec<String> {
+    if dialect != ApiDialect::AnthropicMessages {
+        return Vec::new();
+    }
+    body.get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(anthropic::redacted_data)
+        .collect()
 }
 
 /// Writer for a client dialect (Gemini is never a client dialect here; it falls back to chat).

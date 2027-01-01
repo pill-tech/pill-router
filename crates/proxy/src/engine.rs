@@ -21,7 +21,7 @@ use pill_router_core::routing::{
     account_model_key, api_key, api_model_key, is_harness_rejection_reason, session_hash,
 };
 use pill_router_core::shutdown::{SHUTDOWN_CUT_KIND, SHUTDOWN_CUT_MSG};
-use pill_router_core::signatures::SignatureNamespace;
+use pill_router_core::signatures::{SignatureNamespace, ThoughtSignatureStore, signature_key};
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord, plausible_count};
 use pill_router_core::{
     AccountConfig, ApiDialect, CallerIdentity, ErrorCaller, OAuthCredential, RouterConfig,
@@ -1430,6 +1430,8 @@ pub(crate) struct Chunk {
     /// order: the report covers those bytes too. Empty for a source that
     /// holds nothing back.
     held_at_usage: Vec<usize>,
+    /// The `redacted_thinking` data read ([`Decoder::take_redacted`]).
+    redacted: Vec<String>,
 }
 
 impl Chunk {
@@ -1440,6 +1442,7 @@ impl Chunk {
             events,
             held: 0,
             held_at_usage: Vec::new(),
+            redacted: Vec::new(),
         }
     }
 
@@ -1454,6 +1457,7 @@ impl Chunk {
         self.held_at_usage
             .extend(std::iter::repeat_n(decoder.held_output_bytes(), reports));
         self.events.extend(events);
+        self.redacted.extend(decoder.take_redacted());
     }
 }
 
@@ -1587,10 +1591,12 @@ impl Source {
                     Ok(v) => v,
                     Err(e) => return Some(Err(format!("upstream returned invalid JSON: {e}"))),
                 };
-                Some(Ok(Chunk::new(
+                let mut chunk = Chunk::new(
                     Some(Bytes::from(buf)),
                     remask_errors(dialect::decode_json(*dialect, &v), mask),
-                )))
+                );
+                chunk.redacted = dialect::redacted_in_json(*dialect, &v);
+                Some(Ok(chunk))
             }
             Source::Events(s) => match s.next().await? {
                 Ok(ev) => Some(Ok(Chunk::new(None, vec![ev]))),
@@ -1979,6 +1985,10 @@ impl Tracker {
             }
             self.observe(ev);
         }
+        for data in &chunk.redacted {
+            self.capture
+                .record_blob(data, self.ns, &self.state.signatures);
+        }
         self.held_bytes = chunk.held;
     }
 
@@ -2359,6 +2369,35 @@ impl Target<'_> {
             self.upstream_dialect,
             self.account.map(|a| a.provider),
         )
+    }
+
+    /// Key its replies' reported family is remembered under, for an API
+    /// provider's model id that names no known family (a deployment name the
+    /// host's customer chose), on the wires that carry opaque reasoning.
+    /// `None` for any other target: its id or its account says enough.
+    fn report_key(&self) -> Option<String> {
+        let carries_reasoning = matches!(
+            self.upstream_dialect,
+            Some(ApiDialect::AnthropicMessages | ApiDialect::OpenaiResponses)
+        );
+        (self.api.is_some()
+            && carries_reasoning
+            && pill_router_core::ModelFamily::classify(&self.upstream_model)
+                == pill_router_core::ModelFamily::Other)
+            .then(|| {
+                signature_key(&format!(
+                    "target\u{0}{}\u{0}{}",
+                    self.key, self.upstream_model
+                ))
+            })
+    }
+
+    /// [`Self::family`], by what its replies last reported when its id does
+    /// not tell.
+    fn family_seen(&self, signatures: &ThoughtSignatureStore) -> pill_router_core::ModelFamily {
+        self.report_key()
+            .and_then(|key| signatures.target_family(&key))
+            .unwrap_or_else(|| self.family())
     }
 }
 
@@ -3473,10 +3512,9 @@ pub fn estimate_cost_usd(
     (input * pricing.input_per_mtok + output * pricing.output_per_mtok) / 1_000_000.0
 }
 
-/// Family that produced a committed response: the target's upstream model,
-/// refined by the model the upstream reported in its first event.
-fn committed_family(t: &Target<'_>, buffered: &[Chunk]) -> pill_router_core::ModelFamily {
-    let reported = buffered
+/// Family of the model a reply reports in its first event, if known.
+fn reported_family(buffered: &[Chunk]) -> Option<pill_router_core::ModelFamily> {
+    buffered
         .iter()
         .flat_map(|c| &c.events)
         .find_map(|e| match e {
@@ -3485,8 +3523,17 @@ fn committed_family(t: &Target<'_>, buffered: &[Chunk]) -> pill_router_core::Mod
                 (f != pill_router_core::ModelFamily::Other).then_some(f)
             }
             _ => None,
-        });
-    reported.unwrap_or_else(|| t.family())
+        })
+}
+
+/// Family that produced a committed response: the target's
+/// ([`Target::family_seen`]), refined by the model the upstream reported.
+fn committed_family(
+    t: &Target<'_>,
+    buffered: &[Chunk],
+    signatures: &ThoughtSignatureStore,
+) -> pill_router_core::ModelFamily {
+    reported_family(buffered).unwrap_or_else(|| t.family_seen(signatures))
 }
 
 /// HTTP status for an error that surfaced inside an upstream stream.
@@ -5293,7 +5340,12 @@ impl<'a> Engine<'a> {
             harness: self.harness_attempt,
             settled: false,
         };
-        let producer = committed_family(t, &buffered);
+        let producer = committed_family(t, &buffered, &state.signatures);
+        if let Some(key) = t.report_key()
+            && let Some(f) = reported_family(&buffered)
+        {
+            state.signatures.note_target(self.ctx.ns(), &key, f);
+        }
         let paid = t.api.map(|p| p.pricing.clone());
         let mut tracker = Tracker {
             state: state.clone(),
@@ -5317,7 +5369,7 @@ impl<'a> Engine<'a> {
             reported_bytes: 0,
             input_estimate: self.ctx.body_len as u64 / BYTES_PER_TOKEN,
             ended: false,
-            capture: SignatureCapture::new(producer),
+            capture: SignatureCapture::new(producer).on_wire(t.upstream_dialect),
             message_id: None,
             translated: matches!(mode, Mode::Translate),
             diag: diag.clone(),
@@ -5800,7 +5852,7 @@ impl<'a> Engine<'a> {
                             info.upstream_request_id = request_id;
                             self.log_budget_stop(t, &info, "upstream");
                         }
-                        let producer = committed_family(t, &buffered);
+                        let producer = committed_family(t, &buffered, &self.state.signatures);
                         let mode =
                             self.mode_for(dialect, source.body_kind(), passthrough_body, producer);
                         Ok(self
@@ -5966,7 +6018,7 @@ impl<'a> Engine<'a> {
             .upstream_body(
                 p.dialect,
                 &upstream_model,
-                target.family(),
+                target.family_seen(&self.state.signatures),
                 passthrough,
                 p.transforms.inline_remote_images && !search,
                 extras,

@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::error::CoreResult;
 use crate::provider::ModelFamily;
@@ -53,6 +54,24 @@ const NEGATIVE_CAPACITY: usize = 4096;
 /// Distinct missed signatures remembered per content key.
 const NEGATIVE_PER_KEY: usize = 4;
 
+/// `family` column of the rows that hold a target's reported family (see
+/// [`ThoughtSignatureStore::note_target`]). No [`ModelFamily`] has this name,
+/// so such a row is never read as a signature.
+const TARGET_ROWS: &str = "target";
+/// Targets whose reported family is remembered in memory.
+const TARGET_CAPACITY: usize = 1024;
+/// A target's row is written again once it is this old, so that one still in
+/// use is never pruned.
+const TARGET_REWRITE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// What is remembered of a target.
+struct TargetReport {
+    /// `None`: SQLite holds no report either.
+    family: Option<ModelFamily>,
+    /// When this process last wrote the family to SQLite.
+    saved: Option<Instant>,
+}
+
 /// Short digest of a signature (signatures can be kilobytes long).
 fn sig_digest(signature: &str) -> [u8; 16] {
     let mut out = [0u8; 16];
@@ -70,6 +89,8 @@ pub struct ThoughtSignatureStore {
     /// Bumped by every capture: a miss read from SQLite while a capture ran
     /// is not remembered (it may predate that capture).
     captures: AtomicU64,
+    /// The family each target's replies last reported, by target key.
+    targets: Mutex<LruCache<String, TargetReport>>,
 }
 
 impl ThoughtSignatureStore {
@@ -83,6 +104,9 @@ impl ThoughtSignatureStore {
                 NonZeroUsize::new(NEGATIVE_CAPACITY).expect("non-zero"),
             )),
             captures: AtomicU64::new(0),
+            targets: Mutex::new(LruCache::new(
+                NonZeroUsize::new(TARGET_CAPACITY).expect("non-zero"),
+            )),
         }
     }
 
@@ -254,6 +278,61 @@ impl ThoughtSignatureStore {
                 g.put(content_key.to_string(), vec![digest]);
             }
         }
+    }
+
+    /// Remember that the replies of `target` (a hashed key) report a model of
+    /// `family`. The latest report wins. It outlives a restart, for as long
+    /// as captured signatures do, unless only private requests made it.
+    pub fn note_target(&self, ns: SignatureNamespace, target: &str, family: ModelFamily) {
+        if family == ModelFamily::Other {
+            return;
+        }
+        let db = match &self.db {
+            Some(db) if ns == SignatureNamespace::Captured => Some(db),
+            _ => None,
+        };
+        let write = {
+            let mut g = self.targets.lock();
+            let saved = g
+                .get(target)
+                .filter(|t| t.family == Some(family))
+                .and_then(|t| t.saved);
+            let write = db.is_some() && saved.is_none_or(|at| at.elapsed() >= TARGET_REWRITE);
+            let saved = if write { Some(Instant::now()) } else { saved };
+            let family = Some(family);
+            g.put(target.to_string(), TargetReport { family, saved });
+            write
+        };
+        if write
+            && let Some(db) = db
+            && let Err(e) = db.put_signature(TARGET_ROWS, target, family.as_str())
+        {
+            tracing::warn!(error = %e, "recording a target's model family failed");
+        }
+    }
+
+    /// The family [`Self::note_target`] last recorded for `target`.
+    pub fn target_family(&self, target: &str) -> Option<ModelFamily> {
+        if let Some(t) = self.targets.lock().get(target) {
+            return t.family;
+        }
+        let row = match self.db.as_ref()?.get_signature(TARGET_ROWS, target) {
+            Ok(row) => row,
+            Err(e) => {
+                tracing::warn!(error = %e, "reading a target's model family failed");
+                return None;
+            }
+        };
+        let family =
+            row.and_then(|name| REPLAYABLE_FAMILIES.into_iter().find(|f| f.as_str() == name));
+        let mut g = self.targets.lock();
+        // A report that came while SQLite was read is newer.
+        if let Some(t) = g.get(target) {
+            return t.family;
+        }
+        let saved = None;
+        g.put(target.to_string(), TargetReport { family, saved });
+        family
     }
 
     /// Drop persisted captures older than `older_than` (bounded growth).
@@ -572,6 +651,35 @@ mod tests {
             s.producing_family(ns, &k, "g-sig"),
             Some(ModelFamily::Gemini)
         );
+    }
+
+    #[test]
+    fn a_targets_reported_family_outlives_a_restart_unless_private() {
+        let db = Database::open_in_memory().unwrap();
+        let (captured, private) = (SignatureNamespace::Captured, SignatureNamespace::Private);
+        let s = ThoughtSignatureStore::new(8, Some(db.clone()));
+        assert_eq!(s.target_family("t"), None);
+        s.note_target(captured, "t", ModelFamily::Openai);
+        s.note_target(captured, "t", ModelFamily::Grok);
+        s.note_target(captured, "t", ModelFamily::Other);
+        s.note_target(private, "p", ModelFamily::Grok);
+        for t in ["t", "p"] {
+            assert_eq!(s.target_family(t), Some(ModelFamily::Grok), "{t}");
+        }
+        // The latest report is the one kept, and it is no signature.
+        let fresh = ThoughtSignatureStore::new(8, Some(db.clone()));
+        assert_eq!(fresh.target_family("t"), Some(ModelFamily::Grok));
+        assert_eq!(fresh.target_family("p"), None);
+        assert_eq!(fresh.producing_family(captured, "t", "grok"), None);
+        // A logged request after a private one still writes it down.
+        s.note_target(captured, "p", ModelFamily::Grok);
+        let fresh = ThoughtSignatureStore::new(8, Some(db.clone()));
+        assert_eq!(fresh.target_family("p"), Some(ModelFamily::Grok));
+        // It is pruned with the signatures.
+        s.prune_persisted(chrono::Utc::now() + chrono::Duration::days(1))
+            .unwrap();
+        let fresh = ThoughtSignatureStore::new(8, Some(db));
+        assert_eq!(fresh.target_family("t"), None);
     }
 
     #[test]
