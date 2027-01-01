@@ -496,7 +496,7 @@ fn anthropic_wire_ids<'a>(cfg: &'a RouterConfig, m: &'a ModelRoute) -> Vec<&'a s
     ids
 }
 
-/// The upstream model of each API provider in a route.
+/// The upstream model of each enabled API provider in a route.
 fn api_model_ids<'a>(cfg: &'a RouterConfig, m: &'a ModelRoute) -> Vec<&'a str> {
     m.tiers
         .iter()
@@ -506,6 +506,7 @@ fn api_model_ids<'a>(cfg: &'a RouterConfig, m: &'a ModelRoute) -> Vec<&'a str> {
         })
         .flatten()
         .filter_map(|id| cfg.api_provider(id))
+        .filter(|p| p.enabled)
         .map(|p| p.upstream_model(&m.model))
         .collect()
 }
@@ -1553,6 +1554,44 @@ enabled = true
             s.config.revision(),
         ));
         assert_eq!(row("grok-4.3"), ("low medium".to_string(), None));
+    }
+
+    /// A provider that is off serves nothing: it neither hides the ladder of
+    /// the one that does nor lends the route its own.
+    #[test]
+    fn built_in_grok_ladders_skip_disabled_providers() {
+        let s = state(
+            r#"
+[[api_providers]]
+id = "off"
+enabled = false
+dialect = "openai_responses"
+base_url = "http://127.0.0.1:9/v1"
+model_aliases = { "fast" = "grok-4.3", "gone" = "grok-4.3" }
+
+[[api_providers]]
+id = "on"
+dialect = "openai_responses"
+base_url = "http://127.0.0.1:9/v1"
+model_aliases = { "fast" = "grok-4.7", "gone" = "some-model" }
+
+[[models]]
+model = "fast"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["off", "on"] }
+
+[[models]]
+model = "gone"
+[[models.tiers]]
+target = { kind = "api_provider_pool", providers = ["off", "on"] }
+"#,
+        );
+        let c = capabilities(&s, None);
+        assert_eq!(
+            model(&c, "fast").efforts,
+            ["low", "medium", "high", "xhigh"]
+        );
+        assert!(model(&c, "gone").efforts.is_empty());
     }
 
     #[test]
