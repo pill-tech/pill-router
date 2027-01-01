@@ -49,6 +49,7 @@ fn family_probe_model(f: ModelFamily) -> Option<&'static str> {
         ModelFamily::Claude => Some("claude"),
         ModelFamily::Gemini => Some("gemini"),
         ModelFamily::Openai => Some("gpt"),
+        ModelFamily::Grok => Some("grok"),
         ModelFamily::Other => None,
     }
 }
@@ -109,43 +110,190 @@ fn replayable(producer: ModelFamily, target: ModelFamily) -> bool {
     producer.compatible_with(&target)
 }
 
+/// Family whose signatures a reply from `producer`, read from the `upstream`
+/// wire, is written with for `client`. Grok has no wire of its own: on the
+/// client's own wire its signatures are that wire's, so the client gets them
+/// and can send them back (the router tells them from the wire's native
+/// family by what it recorded). Anywhere else they are foreign.
+pub fn reply_family(
+    producer: ModelFamily,
+    upstream: Option<ApiDialect>,
+    client: ApiDialect,
+) -> ModelFamily {
+    if producer == ModelFamily::Grok && upstream == Some(client) {
+        dialect_family(client)
+    } else {
+        producer
+    }
+}
+
+/// Whether `blob` looks like OpenAI's `encrypted_content`: a Fernet token,
+/// whose version byte and timestamp always encode to this prefix. xAI's
+/// blobs have no such header.
+fn is_openai_blob(blob: &str) -> bool {
+    blob.starts_with("gAAA")
+}
+
+/// Hash under which the store records which family produced `blob`, an opaque
+/// reasoning value (a thinking signature, an `encrypted_content` or the
+/// `data` of a `redacted_thinking` block), whatever its text: omitted
+/// thinking and most of xAI's reasoning items have none to key one by.
+fn blob_key(blob: &str) -> String {
+    signature_key(&format!("blob\u{0}{blob}"))
+}
+
+/// Which family produced `blob`, as recorded when it did
+/// ([`SignatureCapture::record_blob`]). It settles every question about the
+/// blob, on every wire: clients move these values from one API's field to
+/// another's, so neither the field nor the text says who wrote it.
+fn recorded_family(
+    store: &ThoughtSignatureStore,
+    ns: SignatureNamespace,
+    blob: &str,
+) -> Option<ModelFamily> {
+    if blob.is_empty() {
+        return None;
+    }
+    store.blob_family(ns, &blob_key(blob))
+}
+
+/// Which family `sig` was captured for with the thinking `text`. Nothing is
+/// stored for an empty text, so it is never looked up.
+fn text_family(
+    store: &ThoughtSignatureStore,
+    ns: SignatureNamespace,
+    text: &str,
+    sig: &str,
+) -> Option<ModelFamily> {
+    if text.is_empty() {
+        return None;
+    }
+    store.producing_family(ns, &signature_key(text), sig)
+}
+
+/// Which family produced the `encrypted_content` a Responses client sent
+/// with the reasoning `text`: by its record, else by its text, else by its
+/// format. `None` when nothing tells: a blob that is not OpenAI's and that
+/// this router has no record of.
+fn blob_family(
+    store: &ThoughtSignatureStore,
+    ns: SignatureNamespace,
+    text: &str,
+    blob: &str,
+) -> Option<ModelFamily> {
+    if let Some(f) = recorded_family(store, ns, blob) {
+        return Some(f);
+    }
+    let openai = is_openai_blob(blob);
+    match text_family(store, ns, text, blob) {
+        // Grok's were stored as OpenAI's before it was a family of its own.
+        Some(ModelFamily::Openai) if !openai => None,
+        Some(f) => Some(f),
+        None => openai.then_some(ModelFamily::Openai),
+    }
+}
+
+/// Whether an `encrypted_content` of unknown origin may go to
+/// `upstream_model` of the `target` family. It is not OpenAI's
+/// ([`is_openai_blob`]): it goes to Grok, and to a model that is OpenAI's by
+/// its wire alone, but never to a GPT model. `responses_wire`: the target
+/// takes the client's own Responses body, so one whose id names no family
+/// gets it whatever family its replies report.
+fn unknown_blob_replayable(
+    target: ModelFamily,
+    upstream_model: &str,
+    responses_wire: bool,
+) -> bool {
+    let named = ModelFamily::classify(upstream_model);
+    match target {
+        ModelFamily::Grok => true,
+        ModelFamily::Openai => named != ModelFamily::Openai,
+        _ => responses_wire && named == ModelFamily::Other,
+    }
+}
+
+/// The signature to give the thinking `text` of a client that sent none of
+/// its own: the last one the `target` family produced for this exact text.
+/// For an OpenAI target only if it is OpenAI's as far as anything tells: a
+/// Grok one may have been stored as such (see [`blob_family`]).
+fn stored_signature(
+    store: &ThoughtSignatureStore,
+    ns: SignatureNamespace,
+    text: &str,
+    target: ModelFamily,
+    upstream_model: &str,
+) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    let sig = lookup_family(store, ns, target, &signature_key(text))?;
+    let ok = target != ModelFamily::Openai
+        || match blob_family(store, ns, text, &sig) {
+            Some(f) => replayable(f, target),
+            None => unknown_blob_replayable(target, upstream_model, false),
+        };
+    ok.then_some(sig)
+}
+
 /// Prepare thinking blocks and tool calls for a `target`-family upstream:
-/// - a signature stored for this exact thinking text (or tool call) and the
-///   target family wins;
-/// - a client-supplied signature is only kept when its producing family (as
-///   recorded at capture, else the client's dialect family) matches the target
-///   (never Claude -> Gemini or the reverse);
+/// - a signature the client sent whose producer is on record (or shows in
+///   its format, for a Responses client's) stays as it is for that family
+///   and is stripped for any other: never swapped for another turn's;
+/// - else a signature stored for this exact thinking text (or tool call) and
+///   the target family is injected ([`stored_signature`]);
+/// - else the client's own is only kept when its dialect's family matches
+///   the target (never Claude -> Gemini or the reverse); a Responses
+///   client's by [`unknown_blob_replayable`];
 /// - everything else is stripped (the dialect serializer then drops unsigned
 ///   blocks where the upstream requires signatures).
 pub fn sanitize_signatures(
     req: &mut CanonicalRequest,
     target: ModelFamily,
+    upstream_model: &str,
     ns: SignatureNamespace,
     store: &ThoughtSignatureStore,
 ) -> usize {
     let origin = req.origin.map(dialect_family).unwrap_or(ModelFamily::Other);
+    let responses = req.origin == Some(ApiDialect::OpenaiResponses);
     let mut injected = 0;
     for m in &mut req.messages {
         for p in &mut m.content {
             match p {
                 ContentPart::Thinking { text, signature } => {
-                    let key = signature_key(text);
-                    match lookup_family(store, ns, target, &key) {
-                        Some(sig) => {
-                            if signature.as_deref() != Some(sig.as_str()) {
-                                injected += 1;
-                            }
-                            *signature = Some(sig);
+                    let sent = signature.as_deref().unwrap_or_default();
+                    let recorded = recorded_family(store, ns, sent);
+                    // The family its text names is not final: the row that
+                    // says so is the one looked up below, and may be a Grok
+                    // blob stored as OpenAI's.
+                    let by_text = match recorded {
+                        Some(_) => None,
+                        None => text_family(store, ns, text, sent),
+                    };
+                    let by_format = responses && by_text.is_none() && is_openai_blob(sent);
+                    let known = recorded.or(by_format.then_some(ModelFamily::Openai));
+                    if let Some(f) = known {
+                        if !replayable(f, target) {
+                            *signature = None;
                         }
-                        None => {
-                            if let Some(sig) = signature.as_deref() {
-                                let producer =
-                                    store.producing_family(ns, &key, sig).unwrap_or(origin);
-                                if !replayable(producer, target) {
-                                    *signature = None;
-                                }
-                            }
+                        continue;
+                    }
+                    if let Some(sig) = stored_signature(store, ns, text, target, upstream_model) {
+                        if sent != sig {
+                            injected += 1;
                         }
+                        *signature = Some(sig);
+                        continue;
+                    }
+                    let keep = if responses {
+                        match blob_family(store, ns, text, sent) {
+                            Some(f) => replayable(f, target),
+                            None => unknown_blob_replayable(target, upstream_model, false),
+                        }
+                    } else {
+                        by_text.is_none() && replayable(origin, target)
+                    };
+                    if !keep {
+                        *signature = None;
                     }
                 }
                 ContentPart::ToolUse {
@@ -179,16 +327,18 @@ pub fn sanitize_signatures(
 ///
 /// - Anthropic `thinking` blocks keep their signature only when it was produced
 ///   by the target family (or is an unknown client signature and the target is
-///   Claude); a stored target-family signature is injected when available;
+///   Claude). One on record as another family's goes with its block; for any
+///   other a stored target-family signature is injected when available, and
 ///   blocks left unsigned are removed (Anthropic rejects unsigned thinking).
-///   `redacted_thinking` blocks only go to Claude targets.
+///   `redacted_thinking` blocks only go to the family on record as their
+///   producer, and to Claude when there is no record.
 ///   If that leaves the final tool-calling assistant turn without a leading
 ///   thinking block, extended thinking is turned off for the request (see
 ///   [`anthropic_tool_turn_lacks_thinking`]), except on an `upstream_model`
 ///   that thinks by default (Claude 5.x, Fable, Mythos): it thinks anyway,
 ///   so its `thinking` (with `display` and `block_binding`) stays as sent.
 /// - OpenAI Responses `reasoning` items with foreign `encrypted_content` are
-///   removed.
+///   removed (see [`blob_family`] and [`unknown_blob_replayable`]).
 pub fn sanitize_passthrough_json(
     body: &mut Value,
     dialect: ApiDialect,
@@ -217,20 +367,20 @@ pub fn sanitize_passthrough_json(
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_string();
-                        let key = signature_key(&text);
                         let current = b
                             .get("signature")
                             .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        let keep = current.as_deref().is_some_and(|sig| {
-                            let producer = store.producing_family(ns, &key, sig).unwrap_or(native);
-                            replayable(producer, target)
-                        });
-                        if keep {
-                            return true;
+                            .unwrap_or_default();
+                        if let Some(f) = recorded_family(store, ns, current) {
+                            return replayable(f, target);
                         }
-                        match lookup_family(store, ns, target, &key) {
+                        if !current.is_empty() {
+                            let producer = text_family(store, ns, &text, current);
+                            if replayable(producer.unwrap_or(native), target) {
+                                return true;
+                            }
+                        }
+                        match stored_signature(store, ns, &text, target, upstream_model) {
                             Some(sig) => {
                                 b["signature"] = Value::String(sig);
                                 edits += 1;
@@ -239,7 +389,13 @@ pub fn sanitize_passthrough_json(
                             None => false,
                         }
                     }
-                    Some("redacted_thinking") => target == ModelFamily::Claude,
+                    Some("redacted_thinking") => {
+                        let data = b.get("data").and_then(Value::as_str).unwrap_or_default();
+                        match recorded_family(store, ns, data) {
+                            Some(f) => replayable(f, target),
+                            None => target == ModelFamily::Claude,
+                        }
+                    }
                     _ => true,
                 });
                 changed += edits + (before - blocks.len());
@@ -266,7 +422,11 @@ pub fn sanitize_passthrough_json(
                 if it.get("type").and_then(Value::as_str) != Some("reasoning") {
                     return true;
                 }
-                let Some(sig) = it.get("encrypted_content").and_then(Value::as_str) else {
+                let Some(sig) = it
+                    .get("encrypted_content")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                else {
                     return true;
                 };
                 let text: String = it
@@ -279,10 +439,10 @@ pub fn sanitize_passthrough_json(
                             .join("")
                     })
                     .unwrap_or_default();
-                let producer = store
-                    .producing_family(ns, &signature_key(&text), sig)
-                    .unwrap_or(native);
-                replayable(producer, target)
+                match blob_family(store, ns, &text, sig) {
+                    Some(f) => replayable(f, target),
+                    None => unknown_blob_replayable(target, upstream_model, true),
+                }
             });
             changed += before - items.len();
         }
@@ -604,6 +764,9 @@ pub struct SignatureCapture {
     thinking: String,
     tool: Option<(String, String, String)>,
     last: Last,
+    /// A signature right after a tool call is the call's own (see
+    /// [`Self::on_wire`]).
+    signs_tools: bool,
     pub captured: usize,
 }
 
@@ -622,12 +785,39 @@ impl SignatureCapture {
             thinking: String::new(),
             tool: None,
             last: Last::None,
+            signs_tools: true,
             captured: 0,
         }
     }
 
+    /// The `upstream` wire the reply is read from. Only Gemini's signs its
+    /// tool calls; on any other a signature after a call is that of a
+    /// reasoning item with no text.
+    pub fn on_wire(mut self, upstream: Option<ApiDialect>) -> Self {
+        self.signs_tools = !matches!(
+            upstream,
+            Some(
+                ApiDialect::AnthropicMessages
+                    | ApiDialect::OpenaiChat
+                    | ApiDialect::OpenaiResponses
+            )
+        );
+        self
+    }
+
     pub fn family(&self) -> ModelFamily {
         self.family
+    }
+
+    /// Record that this family produced `blob` (see [`recorded_family`]).
+    /// Only a hash of it is stored.
+    pub fn record_blob(&self, blob: &str, ns: SignatureNamespace, store: &ThoughtSignatureStore) {
+        if blob.is_empty() {
+            return;
+        }
+        if let Err(e) = store.record_blob(ns, self.family, &blob_key(blob)) {
+            tracing::warn!(error = %e, "recording a reasoning blob's family failed");
+        }
     }
 
     pub fn observe(
@@ -659,16 +849,16 @@ impl SignatureCapture {
                 }
             }
             StreamEvent::SignatureDelta { signature } => {
-                let key = if self.last == Last::Tool {
+                let after_tool = self.last == Last::Tool;
+                let key = if after_tool && self.signs_tools {
                     self.tool
                         .take()
                         .map(|(id, name, args)| tool_signature_key(&id, &name, &args))
-                } else if !self.thinking.is_empty() {
-                    let k = signature_key(&self.thinking);
-                    self.thinking.clear();
-                    Some(k)
                 } else {
-                    None
+                    self.record_blob(signature, ns, store);
+                    // Text from before the call is not this signature's.
+                    let text = std::mem::take(&mut self.thinking);
+                    (!after_tool && !text.is_empty()).then(|| signature_key(&text))
                 };
                 self.last = Last::None;
                 if let Some(key) = key
@@ -777,13 +967,13 @@ mod tests {
             ..Default::default()
         };
         let mut r = mk();
-        sanitize_signatures(&mut r, ModelFamily::Gemini, ns, &store);
+        sanitize_signatures(&mut r, ModelFamily::Gemini, "gemini-4-neon", ns, &store);
         assert!(matches!(
             &r.messages[0].content[0],
             ContentPart::ToolUse { signature: Some(s), .. } if s == "fc-sig"
         ));
         let mut r = mk();
-        sanitize_signatures(&mut r, ModelFamily::Claude, ns, &store);
+        sanitize_signatures(&mut r, ModelFamily::Claude, "claude-opus-5-5", ns, &store);
         assert!(matches!(
             &r.messages[0].content[0],
             ContentPart::ToolUse {
@@ -813,7 +1003,7 @@ mod tests {
             origin: Some(ApiDialect::AnthropicMessages),
             ..Default::default()
         };
-        sanitize_signatures(&mut r, ModelFamily::Claude, ns, &store);
+        sanitize_signatures(&mut r, ModelFamily::Claude, "claude-opus-5-5", ns, &store);
         assert!(matches!(
             &r.messages[0].content[0],
             ContentPart::Thinking {
@@ -960,7 +1150,7 @@ mod tests {
                 origin: Some(ApiDialect::AnthropicMessages),
                 ..Default::default()
             };
-            sanitize_signatures(&mut r, ModelFamily::Claude, ns, &store);
+            sanitize_signatures(&mut r, ModelFamily::Claude, "claude-opus-5-5", ns, &store);
             assert!(matches!(
                 &r.messages[0].content[0],
                 ContentPart::Thinking {
@@ -1058,7 +1248,7 @@ mod tests {
             )
             .unwrap();
         let mut r = cross_family_tool_turn(Some(json!({"budget_tokens": 4096})));
-        sanitize_signatures(&mut r, ModelFamily::Claude, ns, &store);
+        sanitize_signatures(&mut r, ModelFamily::Claude, "claude-opus-5-5", ns, &store);
         let body =
             crate::dialect::build_request(ApiDialect::AnthropicMessages, &r, "claude-opus-5-5")
                 .unwrap();
@@ -1085,7 +1275,7 @@ mod tests {
             )
             .unwrap();
         let mut r = cross_family_tool_turn(Some(json!({"budget_tokens": 4096})));
-        sanitize_signatures(&mut r, ModelFamily::Claude, ns, &store);
+        sanitize_signatures(&mut r, ModelFamily::Claude, "claude-opus-5-5", ns, &store);
         // Claude 5.5 takes adaptive thinking with an effort ...
         let body =
             crate::dialect::build_request(ApiDialect::AnthropicMessages, &r, "claude-opus-5-5")
@@ -1112,7 +1302,7 @@ mod tests {
             .capture_family(ns, ModelFamily::Claude, &key, "g-fc-sig")
             .unwrap();
         let mut r = cross_family_tool_turn(None);
-        sanitize_signatures(&mut r, ModelFamily::Gemini, ns, &store);
+        sanitize_signatures(&mut r, ModelFamily::Gemini, "gemini-4-neon", ns, &store);
         let body =
             crate::dialect::build_request(ApiDialect::GeminiNative, &r, "gemini-4-neon").unwrap();
         let parts = &body["contents"][1]["parts"];
@@ -1255,7 +1445,7 @@ mod tests {
             origin: Some(ApiDialect::AnthropicMessages),
             ..Default::default()
         };
-        sanitize_signatures(&mut r, ModelFamily::Claude, ns, &store);
+        sanitize_signatures(&mut r, ModelFamily::Claude, "claude-opus-5-5", ns, &store);
         let sigs: Vec<Option<String>> = r.messages[1]
             .content
             .iter()

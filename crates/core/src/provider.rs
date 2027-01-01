@@ -172,6 +172,7 @@ pub enum ModelFamily {
     Claude,
     Gemini,
     Openai,
+    Grok,
     Other,
 }
 
@@ -196,6 +197,8 @@ impl ModelFamily {
             || m.starts_with("chatgpt")
         {
             ModelFamily::Openai
+        } else if m.starts_with("grok") {
+            ModelFamily::Grok
         } else {
             ModelFamily::Other
         }
@@ -206,6 +209,7 @@ impl ModelFamily {
             ModelFamily::Claude => "claude",
             ModelFamily::Gemini => "gemini",
             ModelFamily::Openai => "openai",
+            ModelFamily::Grok => "grok",
             ModelFamily::Other => "other",
         }
     }
@@ -214,6 +218,24 @@ impl ModelFamily {
     pub fn compatible_with(&self, other: &ModelFamily) -> bool {
         self == other && *self != ModelFamily::Other
     }
+}
+
+/// The release a Grok model id names (`grok-4.7` for `x-ai/grok-4.7`,
+/// `grok-4.7-latest` and `grok-4.7-20261201`): its last path segment,
+/// lowercased, without the `-latest` or date suffix xAI's aliases add. Any
+/// other suffix names another model and stays. `None` for other families.
+pub fn grok_release(model: &str) -> Option<String> {
+    if ModelFamily::classify(model) != ModelFamily::Grok {
+        return None;
+    }
+    let m = model.to_ascii_lowercase();
+    let m = m.rsplit('/').next().unwrap_or(&m);
+    let is_alias =
+        |s: &str| s == "latest" || (s.len() >= 4 && s.bytes().all(|c| c.is_ascii_digit()));
+    Some(match m.rsplit_once('-') {
+        Some((release, suffix)) if is_alias(suffix) => release.to_string(),
+        _ => m.to_string(),
+    })
 }
 
 /// Antigravity quota family for a model id (`claude_gpt`, `gemini_argon`, `gemini`).
@@ -231,7 +253,8 @@ pub fn antigravity_family(model: &str) -> String {
                 "gemini".to_string()
             }
         }
-        ModelFamily::Other => "other".to_string(),
+        // Antigravity serves no Grok model.
+        ModelFamily::Grok | ModelFamily::Other => "other".to_string(),
     }
 }
 
@@ -286,6 +309,58 @@ mod tests {
         assert_eq!(ModelFamily::classify("llama-4"), ModelFamily::Other);
         assert!(!ModelFamily::Other.compatible_with(&ModelFamily::Other));
         assert!(!ModelFamily::Claude.compatible_with(&ModelFamily::Gemini));
+    }
+
+    #[test]
+    fn grok_is_its_own_family() {
+        for id in [
+            "grok-4.7",
+            "grok-5-beta",
+            "x-ai/grok-5-beta",
+            "openrouter/x-ai/grok-4.3",
+            "Grok-4.5",
+        ] {
+            assert_eq!(ModelFamily::classify(id), ModelFamily::Grok, "{id}");
+            // Antigravity meters no Grok model: it stays in no known family.
+            assert_eq!(antigravity_family(id), "other", "{id}");
+        }
+        for id in ["not-grok-4.7", "grok/llama-4", "x-ai/other"] {
+            assert_eq!(ModelFamily::classify(id), ModelFamily::Other, "{id}");
+        }
+        assert_eq!(ModelFamily::Grok.as_str(), "grok");
+        assert_eq!(
+            serde_json::to_value(ModelFamily::Grok).unwrap(),
+            serde_json::json!("grok")
+        );
+        assert!(ModelFamily::Grok.compatible_with(&ModelFamily::Grok));
+        for other in [
+            ModelFamily::Claude,
+            ModelFamily::Gemini,
+            ModelFamily::Openai,
+            ModelFamily::Other,
+        ] {
+            assert!(!ModelFamily::Grok.compatible_with(&other));
+            assert!(!other.compatible_with(&ModelFamily::Grok));
+        }
+    }
+
+    #[test]
+    fn grok_releases_drop_only_alias_suffixes() {
+        for (id, want) in [
+            ("grok-4.7", Some("grok-4.7")),
+            ("x-ai/Grok-4.7", Some("grok-4.7")),
+            ("grok-4.7-latest", Some("grok-4.7")),
+            ("grok-4.3-0415", Some("grok-4.3")),
+            ("grok-4.7-20261201", Some("grok-4.7")),
+            ("grok-5-beta", Some("grok-5-beta")),
+            ("grok-5", Some("grok-5")),
+            ("grok-4.7-fast", Some("grok-4.7-fast")),
+            ("grok-4.20-multi-agent", Some("grok-4.20-multi-agent")),
+            ("gpt-6-astra", None),
+            ("llama-4", None),
+        ] {
+            assert_eq!(grok_release(id).as_deref(), want, "{id}");
+        }
     }
 
     #[test]

@@ -154,6 +154,8 @@ fn infer_provider(
             SubscriptionProvider::Antigravity,
         ],
         ModelFamily::Gemini => &[SubscriptionProvider::Antigravity],
+        // No subscription serves Grok models.
+        ModelFamily::Grok => &[],
         ModelFamily::Other => &[SubscriptionProvider::Muse],
     };
     candidates.iter().copied().find(|p| available.contains(p))
@@ -810,6 +812,21 @@ mod tests {
             c.classify("gpt-6", "api:x").unwrap().provider == SubscriptionProvider::Antigravity
         );
     }
+
+    /// Grok traffic on an API key is no subscription's demand; a model of no
+    /// known family still counts as Muse's.
+    #[test]
+    fn grok_api_usage_is_no_subscription_demand() {
+        let accounts = [acct("mu", SubscriptionProvider::Muse)];
+        let c = StreamClassifier::new(&accounts, &[]);
+        assert_eq!(c.classify("grok-4.7", "api:xai"), None);
+        assert_eq!(c.classify("x-ai/grok-5-beta", "api:xai"), None);
+        assert_eq!(
+            c.classify("muse-1", "api:x").unwrap().provider,
+            SubscriptionProvider::Muse
+        );
+    }
+
     #[test]
     fn scope_for_matches_codename_display_name_and_whole_tokens() {
         use pill_router_core::quota::{BucketKey, QuotaBucket};

@@ -1064,15 +1064,28 @@ fn opaque_block_is_output(b: &Value) -> bool {
     }
 }
 
+/// The non-empty `data` of a `redacted_thinking` block.
+pub(super) fn redacted_data(b: &Value) -> Option<String> {
+    let data = b.get("data").and_then(Value::as_str)?;
+    (b.get("type").and_then(Value::as_str) == Some("redacted_thinking") && !data.is_empty())
+        .then(|| data.to_string())
+}
+
 #[derive(Default)]
 pub struct AnthropicDecoder {
     tools: HashMap<u64, String>,
     /// Indexes of open `thinking` and `redacted_thinking` blocks: anything
     /// streamed into one is the model still reasoning.
     thinking: std::collections::HashSet<u64>,
+    /// See [`Decoder::take_redacted`].
+    redacted: Vec<String>,
 }
 
 impl Decoder for AnthropicDecoder {
+    fn take_redacted(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.redacted)
+    }
+
     fn frame(&mut self, f: &SseFrame) -> Vec<StreamEvent> {
         let Ok(v) = serde_json::from_str::<Value>(&f.data) else {
             return Vec::new();
@@ -1138,6 +1151,7 @@ impl Decoder for AnthropicDecoder {
                     }
                     Some("redacted_thinking") => {
                         self.thinking.insert(idx);
+                        self.redacted.extend(redacted_data(b));
                         if opaque_block_is_output(b) {
                             out.push(StreamEvent::Progress);
                         }

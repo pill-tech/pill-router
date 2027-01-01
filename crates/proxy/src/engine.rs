@@ -21,7 +21,7 @@ use pill_router_core::routing::{
     account_model_key, api_key, api_model_key, is_harness_rejection_reason, session_hash,
 };
 use pill_router_core::shutdown::{SHUTDOWN_CUT_KIND, SHUTDOWN_CUT_MSG};
-use pill_router_core::signatures::SignatureNamespace;
+use pill_router_core::signatures::{SignatureNamespace, ThoughtSignatureStore, signature_key};
 use pill_router_core::usage::{ErrorEvent, ErrorProvenance, UsageRecord, plausible_count};
 use pill_router_core::{
     AccountConfig, ApiDialect, CallerIdentity, ErrorCaller, OAuthCredential, RouterConfig,
@@ -63,7 +63,8 @@ use crate::sse::{SseFrame, SseParser};
 use crate::state::{AccountLock, ProxyState};
 use crate::thinking;
 use crate::thinking::{
-    SignatureCapture, producing_family, sanitize_passthrough_json, sanitize_signatures,
+    SignatureCapture, producing_family, reply_family, sanitize_passthrough_json,
+    sanitize_signatures,
 };
 
 const MAX_JSON_BODY: usize = 64 * 1024 * 1024;
@@ -1429,6 +1430,8 @@ pub(crate) struct Chunk {
     /// order: the report covers those bytes too. Empty for a source that
     /// holds nothing back.
     held_at_usage: Vec<usize>,
+    /// The `redacted_thinking` data read ([`Decoder::take_redacted`]).
+    redacted: Vec<String>,
 }
 
 impl Chunk {
@@ -1439,6 +1442,7 @@ impl Chunk {
             events,
             held: 0,
             held_at_usage: Vec::new(),
+            redacted: Vec::new(),
         }
     }
 
@@ -1453,6 +1457,7 @@ impl Chunk {
         self.held_at_usage
             .extend(std::iter::repeat_n(decoder.held_output_bytes(), reports));
         self.events.extend(events);
+        self.redacted.extend(decoder.take_redacted());
     }
 }
 
@@ -1586,10 +1591,12 @@ impl Source {
                     Ok(v) => v,
                     Err(e) => return Some(Err(format!("upstream returned invalid JSON: {e}"))),
                 };
-                Some(Ok(Chunk::new(
+                let mut chunk = Chunk::new(
                     Some(Bytes::from(buf)),
                     remask_errors(dialect::decode_json(*dialect, &v), mask),
-                )))
+                );
+                chunk.redacted = dialect::redacted_in_json(*dialect, &v);
+                Some(Ok(chunk))
             }
             Source::Events(s) => match s.next().await? {
                 Ok(ev) => Some(Ok(Chunk::new(None, vec![ev]))),
@@ -1978,6 +1985,10 @@ impl Tracker {
             }
             self.observe(ev);
         }
+        for data in &chunk.redacted {
+            self.capture
+                .record_blob(data, self.ns, &self.state.signatures);
+        }
         self.held_bytes = chunk.held;
     }
 
@@ -2358,6 +2369,39 @@ impl Target<'_> {
             self.upstream_dialect,
             self.account.map(|a| a.provider),
         )
+    }
+
+    /// Key its replies' reported family is remembered under, for an API
+    /// provider's model id that names no known family (a deployment name the
+    /// host's customer chose), on the wires that carry opaque reasoning.
+    /// `None` for any other target: its id or its account says enough.
+    fn report_key(&self) -> Option<String> {
+        let carries_reasoning = matches!(
+            self.upstream_dialect,
+            Some(ApiDialect::AnthropicMessages | ApiDialect::OpenaiResponses)
+        );
+        (self.api.is_some()
+            && carries_reasoning
+            && pill_router_core::ModelFamily::classify(&self.upstream_model)
+                == pill_router_core::ModelFamily::Other)
+            .then(|| {
+                signature_key(&format!(
+                    "target\u{0}{}\u{0}{}",
+                    self.key, self.upstream_model
+                ))
+            })
+    }
+
+    /// [`Self::family`], by what its replies last reported when its id does
+    /// not tell.
+    fn family_seen(
+        &self,
+        ns: SignatureNamespace,
+        signatures: &ThoughtSignatureStore,
+    ) -> pill_router_core::ModelFamily {
+        self.report_key()
+            .and_then(|key| signatures.target_family(ns, &key))
+            .unwrap_or_else(|| self.family())
     }
 }
 
@@ -3472,20 +3516,35 @@ pub fn estimate_cost_usd(
     (input * pricing.input_per_mtok + output * pricing.output_per_mtok) / 1_000_000.0
 }
 
-/// Family that produced a committed response: the target's upstream model,
-/// refined by the model the upstream reported in its first event.
-fn committed_family(t: &Target<'_>, buffered: &[Chunk]) -> pill_router_core::ModelFamily {
-    let reported = buffered
+/// Family of the model a reply names in its first event: `Other` if it names
+/// one of no known family, `None` if it names none.
+fn reported_family(buffered: &[Chunk]) -> Option<pill_router_core::ModelFamily> {
+    buffered
         .iter()
         .flat_map(|c| &c.events)
         .find_map(|e| match e {
-            StreamEvent::MessageStart { model: Some(m), .. } => {
-                let f = pill_router_core::ModelFamily::classify(m);
-                (f != pill_router_core::ModelFamily::Other).then_some(f)
+            StreamEvent::MessageStart { model: Some(m), .. } if !m.trim().is_empty() => {
+                Some(pill_router_core::ModelFamily::classify(m))
             }
             _ => None,
-        });
-    reported.unwrap_or_else(|| t.family())
+        })
+}
+
+/// Family that produced a committed response, by the family it `reported`
+/// ([`reported_family`]), else by what is known of the target. A name of no
+/// known family is the target's own, so what an earlier reply reported no
+/// longer counts.
+fn committed_family(
+    t: &Target<'_>,
+    reported: Option<pill_router_core::ModelFamily>,
+    ns: SignatureNamespace,
+    signatures: &ThoughtSignatureStore,
+) -> pill_router_core::ModelFamily {
+    match reported {
+        Some(pill_router_core::ModelFamily::Other) => t.family(),
+        Some(f) => f,
+        None => t.family_seen(ns, signatures),
+    }
 }
 
 /// HTTP status for an error that surfaced inside an upstream stream.
@@ -4777,8 +4836,13 @@ impl<'a> Engine<'a> {
         let wire = dialect::media_wire::MediaWire::Api(dialect);
         dialect::media_wire::precheck(wire, &c).map_err(BodyError::from)?;
         c.stream = self.ctx.client_stream || dialect == ApiDialect::AnthropicMessages;
-        self.sanitizer_modified =
-            sanitize_signatures(&mut c, producer, self.ctx.ns(), &self.state.signatures) > 0;
+        self.sanitizer_modified = sanitize_signatures(
+            &mut c,
+            producer,
+            upstream_model,
+            self.ctx.ns(),
+            &self.state.signatures,
+        ) > 0;
         self.prefetch_media(
             &mut c,
             wire,
@@ -5287,7 +5351,13 @@ impl<'a> Engine<'a> {
             harness: self.harness_attempt,
             settled: false,
         };
-        let producer = committed_family(t, &buffered);
+        let reported = reported_family(&buffered);
+        let producer = committed_family(t, reported, self.ctx.ns(), &state.signatures);
+        if let Some(key) = t.report_key()
+            && let Some(f) = reported
+        {
+            state.signatures.note_target(self.ctx.ns(), &key, f);
+        }
         let paid = t.api.map(|p| p.pricing.clone());
         let mut tracker = Tracker {
             state: state.clone(),
@@ -5311,7 +5381,7 @@ impl<'a> Engine<'a> {
             reported_bytes: 0,
             input_estimate: self.ctx.body_len as u64 / BYTES_PER_TOKEN,
             ended: false,
-            capture: SignatureCapture::new(producer),
+            capture: SignatureCapture::new(producer).on_wire(t.upstream_dialect),
             message_id: None,
             translated: matches!(mode, Mode::Translate),
             diag: diag.clone(),
@@ -5322,6 +5392,7 @@ impl<'a> Engine<'a> {
             _admission: admission,
         };
         let client = self.client();
+        let shown = reply_family(producer, t.upstream_dialect, client);
         // A translated reply always names the model the client asked for
         // (its alias, never the canonical or upstream id), whatever upstream
         // reports; passthrough streams upstream bytes verbatim.
@@ -5452,7 +5523,7 @@ impl<'a> Engine<'a> {
                 Outcome::Done(resp)
             }
             Mode::Translate if self.ctx.client_stream => {
-                let mut writer = dialect::writer_for_reply(client, &model, producer, muse);
+                let mut writer = dialect::writer_for_reply(client, &model, shown, muse);
                 let body = async_stream::stream! {
                     let mut terminal = false;
                     let mut failed = false;
@@ -5548,7 +5619,7 @@ impl<'a> Engine<'a> {
                 // Non-stream client: drain everything first so an upstream error
                 // becomes an error response, never a 200 with an empty `stop`;
                 // a stream cut short or too large to buffer is a 502 too.
-                let keep = dialect::client_keeps_signatures(client, producer);
+                let keep = dialect::client_keeps_signatures(client, shown);
                 // Responses SSE for a Responses client (Codex's forced
                 // `stream: true`): rebuild the upstream's own object instead of
                 // re-assembling it from neutral events.
@@ -5702,8 +5773,10 @@ impl<'a> Engine<'a> {
         if matches!(
             self.client(),
             ApiDialect::AnthropicMessages | ApiDialect::OpenaiResponses
-        ) && !dialect::client_keeps_signatures(self.client(), producer)
-        {
+        ) && !dialect::client_keeps_signatures(
+            self.client(),
+            reply_family(producer, Some(upstream), self.client()),
+        ) {
             return Mode::Translate;
         }
         let upstream_streams = kind == BodyKind::Sse;
@@ -5791,7 +5864,12 @@ impl<'a> Engine<'a> {
                             info.upstream_request_id = request_id;
                             self.log_budget_stop(t, &info, "upstream");
                         }
-                        let producer = committed_family(t, &buffered);
+                        let producer = committed_family(
+                            t,
+                            reported_family(&buffered),
+                            self.ctx.ns(),
+                            &self.state.signatures,
+                        );
                         let mode =
                             self.mode_for(dialect, source.body_kind(), passthrough_body, producer);
                         Ok(self
@@ -5957,7 +6035,7 @@ impl<'a> Engine<'a> {
             .upstream_body(
                 p.dialect,
                 &upstream_model,
-                target.family(),
+                target.family_seen(self.ctx.ns(), &self.state.signatures),
                 passthrough,
                 p.transforms.inline_remote_images && !search,
                 extras,
@@ -7406,6 +7484,7 @@ impl<'a> Engine<'a> {
         self.sanitizer_modified = sanitize_signatures(
             &mut req,
             target.family(),
+            &target.upstream_model,
             self.ctx.ns(),
             &self.state.signatures,
         ) > 0;
