@@ -62,16 +62,18 @@ describe("Accounts", () => {
     expect(control()).toHaveAttribute("data-agent-confirm")
 
     await user.click(control())
-    let ask = await screen.findByRole("alertdialog", { name: "Connect straight to xAI?" })
-    expect(ask).toHaveTextContent("It could limit or suspend your account.")
+    let ask = await screen.findByRole("alertdialog", { name: "Connect Grok #1 straight to xAI?" })
+    // What it gives, that xAI hasn't allowed it, and what it could cost.
+    expect(ask).toHaveTextContent("Coding apps can then use their tools with this plan. xAI hasn't said this is allowed, and could limit or suspend the account.")
+    expect(within(ask).getByRole("button", { name: "Connect" })).toHaveAttribute("data-agent-confirm", "Connects Grok #1 straight to xAI")
     await user.click(within(ask).getByRole("button", { name: "Cancel" }))
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())
     expect(patches()).toHaveLength(0)
     expect(control()).not.toBeChecked()
 
     await user.click(control())
-    ask = await screen.findByRole("alertdialog", { name: "Connect straight to xAI?" })
-    await user.click(within(ask).getByRole("button", { name: "Turn on" }))
+    ask = await screen.findByRole("alertdialog", { name: "Connect Grok #1 straight to xAI?" })
+    await user.click(within(ask).getByRole("button", { name: "Connect" }))
     await waitFor(() => expect(control()).toBeChecked())
     expect(patches().map((c) => c.body)).toEqual([{ http_oauth_enabled: true }])
     await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull())

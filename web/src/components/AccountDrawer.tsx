@@ -27,6 +27,7 @@ import {
   clamp,
   compact,
   compareBuckets,
+  directProblem,
   healthReason,
   httpOauthAllowed,
   latency,
@@ -528,7 +529,7 @@ export function AccountDrawer({
               {a.last_error ? (
                 <div>
                   <dt>Last error</dt>
-                  <dd className="err-txt">{plainError(a.last_error, a.provider)}</dd>
+                  <dd className="err-txt">{directProblem(a)?.full ?? plainError(a.last_error, a.provider)}</dd>
                 </div>
               ) : null}
             </dl>
@@ -658,10 +659,10 @@ export function AccountDrawer({
                   confirmOn={
                     a.provider === "grok"
                       ? {
-                          title: "Connect straight to xAI?",
-                          description:
-                            "Coding apps can then use their tools with this Grok plan. xAI hasn't said apps like this one may do that. It could limit or suspend your account.",
-                          confirmLabel: "Turn on",
+                          title: `Connect ${name} straight to xAI?`,
+                          description: "Coding apps can then use their tools with this plan. xAI hasn't said this is allowed, and could limit or suspend the account.",
+                          confirmLabel: "Connect",
+                          agentNote: `Connects ${name} straight to xAI`,
                           onConfirm: async () => {
                             await patch(`/api/accounts/${encodeURIComponent(a.id)}`, { http_oauth_enabled: true })
                             invalidate()

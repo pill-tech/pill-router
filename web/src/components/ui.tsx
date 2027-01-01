@@ -176,8 +176,11 @@ export function SwitchRow({
   disabled?: boolean
   /** Marks the switch `data-agent-confirm`, so an agent's step on it needs the person at the screen. */
   agentConfirm?: string
-  /** Asked before the switch goes on, never before it goes off. It stays off until `onConfirm` succeeds. */
-  confirmOn?: { title: string; description: ReactNode; confirmLabel: string; onConfirm: () => Promise<unknown> }
+  /**
+   * Asked before the switch goes on, never before it goes off. It stays off until `onConfirm` succeeds. The question
+   * opens on Cancel, so a second press of the key that asked it is no yes.
+   */
+  confirmOn?: { title: string; description: ReactNode; confirmLabel: string; agentNote?: string; onConfirm: () => Promise<unknown> }
   children?: ReactNode
 }) {
   const [asking, setAsking] = useState(false)
@@ -204,7 +207,7 @@ export function SwitchRow({
       {confirmOn ? (
         <AlertDialog open={asking} onOpenChange={setAsking}>
           <AlertDialogBackdrop />
-          <ConfirmContent {...confirmOn} agentNote={agentConfirm} error={error} setError={setError} />
+          <ConfirmContent {...confirmOn} startOnCancel error={error} setError={setError} />
         </AlertDialog>
       ) : null}
     </>
@@ -272,6 +275,7 @@ function ConfirmContent({
   confirmLabel,
   onConfirm,
   agentNote,
+  startOnCancel,
   error,
   setError,
 }: {
@@ -280,11 +284,14 @@ function ConfirmContent({
   confirmLabel: string
   onConfirm: () => Promise<unknown>
   agentNote?: string
+  /** Opens with the focus on Cancel instead of the first button. */
+  startOnCancel?: boolean
   error: string | null
   setError: (e: string | null) => void
 }) {
+  const cancel = useRef<HTMLButtonElement>(null)
   return (
-    <AlertDialogContent>
+    <AlertDialogContent initialFocus={startOnCancel ? () => cancel.current : undefined}>
       <div className="dlg-head">
         <div>
           <AlertDialogTitle>{title}</AlertDialogTitle>
@@ -313,7 +320,9 @@ function ConfirmContent({
         >
           {confirmLabel}
         </AlertDialogClose>
-        <AlertDialogClose className="btn btn-ghost">Cancel</AlertDialogClose>
+        <AlertDialogClose ref={cancel} className="btn btn-ghost">
+          Cancel
+        </AlertDialogClose>
       </div>
     </AlertDialogContent>
   )
