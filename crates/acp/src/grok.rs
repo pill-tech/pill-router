@@ -432,9 +432,18 @@ fn refuses_sign_in(text: &str, status: Option<u16>) -> bool {
                 .is_some_and(|why| {
                     let why = why.to_ascii_lowercase();
                     why == "http 401"
-                        || ["unauthenticated", "unauthorized", "bad-credentials"]
-                            .iter()
-                            .any(|p| why.contains(p))
+                        || [
+                            "unauthenticated",
+                            "unauthorized",
+                            "bad-credentials",
+                            "invalid credentials",
+                            "invalid token",
+                            "expired token",
+                            "token expired",
+                            "token has expired",
+                        ]
+                        .iter()
+                        .any(|p| why.contains(p))
                 })
 }
 
@@ -979,6 +988,7 @@ mod tests {
         for e in [
             http(401, "invalid token"),
             billing("HTTP 401"),
+            billing("invalid token"),
             billing("Token refused [WKE=unauthenticated:bad-credentials]"),
         ] {
             assert_eq!(e.code, AUTH_REQUIRED, "{e}");
