@@ -212,6 +212,7 @@ export function ago(iso: string | null | undefined, now: number): string {
 const WEEKDAY = new Intl.DateTimeFormat("en-GB", { weekday: "short" })
 const HHMM = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false })
 const DAYMONTH = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short" })
+const DAYMONTHYEAR = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric" })
 
 export function clock(iso: string | Date): string {
   return HHMM.format(typeof iso === "string" ? new Date(iso) : iso)
@@ -234,12 +235,13 @@ export function dayMonth(iso: string | null | undefined): string {
   return DAYMONTH.format(new Date(iso))
 }
 
-/** `9–12 Jan`, `30 Dec – 2 Jan`, or one day. */
+/** `9–12 Jan`, `30 Dec – 2 Jan`, or one day. Twelve months apart or more, both years: `5 Jan 2026 – 12 Jan 2027`. */
 export function daySpan(from: string, to: string): string {
   const [a, b] = [new Date(from), new Date(to)]
-  const [first, last] = [DAYMONTH.format(a), DAYMONTH.format(b)]
-  if (first === last) return last
-  return a.getMonth() === b.getMonth() ? `${a.getDate()}–${last}` : `${first} – ${last}`
+  const months = (b.getFullYear() - a.getFullYear()) * 12 + b.getMonth() - a.getMonth()
+  const last = DAYMONTH.format(b)
+  if (months === 0) return a.getDate() === b.getDate() ? last : `${a.getDate()}–${last}`
+  return months < 12 ? `${DAYMONTH.format(a)} – ${last}` : `${DAYMONTHYEAR.format(a)} – ${DAYMONTHYEAR.format(b)}`
 }
 
 /** `9–12 Jan · estimated` */

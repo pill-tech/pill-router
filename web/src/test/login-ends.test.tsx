@@ -34,6 +34,14 @@ describe("words", () => {
     expect(loginEndsText(ends(7, 10, false))).toBe("9–12 Jan")
   })
 
+  test("a range of a year or more names both years", () => {
+    const on = (y: number, m: number, d: number) => new Date(y, m, d, 12).toISOString()
+    expect(daySpan(on(2026, 0, 5), on(2027, 0, 12))).toBe("5 Jan 2026 – 12 Jan 2027")
+    expect(daySpan(on(2026, 0, 5), on(2027, 0, 5))).toBe("5 Jan 2026 – 5 Jan 2027")
+    expect(daySpan(on(2026, 0, 5), on(2027, 1, 2))).toBe("5 Jan 2026 – 2 Feb 2027")
+    expect(daySpan(on(2026, 1, 5), on(2027, 0, 12))).toBe("5 Feb – 12 Jan")
+  })
+
   test("soon starts a week before the soonest end", () => {
     const at = (ms: number): LoginEnds => ({ earliest: new Date(NOW + ms).toISOString(), latest: new Date(NOW + ms + 3 * DAY).toISOString(), estimated: false })
     expect(loginEndsSoon(at(7 * DAY), NOW)).toBe(true)
