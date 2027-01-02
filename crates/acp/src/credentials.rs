@@ -62,8 +62,7 @@ use crate::harness::{account_home, materialize_credential_with, read_home_creden
 use crate::removal::{configured, unless_removed};
 use crate::signin::{SigninEndpoints, SigninSettingsSource, TokenFormat};
 
-/// Account meta key: when pill-router last sealed a credential into the vault.
-pub const META_VAULT_WRITTEN: &str = "cred_vault_written_at";
+pub use pill_router_core::credentials::META_VAULT_WRITTEN;
 /// Account meta key: mtime of the credential file pill-router last wrote into the home.
 pub const META_HOME_WRITTEN: &str = "cred_home_written_at";
 /// Account meta key: the token endpoint rejected pill-router's own renewal of
@@ -193,6 +192,24 @@ pub fn store_vault_credential(
     Ok(())
 }
 
+/// `cred`, just stored, came from a renewal, the router's or the harness's:
+/// keep what it says about the end of the login, if that is earlier than what
+/// is known. The credential is good either way, so a failure is only logged.
+/// Call it inside [`credential_writes`].
+fn note_login_end(
+    db: &Database,
+    provider: SubscriptionProvider,
+    account_id: &str,
+    cred: &OAuthCredential,
+) {
+    let (SubscriptionProvider::ClaudeCode, Some(ends)) = (provider, cred.login_ends_at) else {
+        return;
+    };
+    if let Err(e) = db.note_login_end(account_id, ends) {
+        tracing::warn!(account = account_id, error = %e, "could not store when the login ends");
+    }
+}
+
 /// Write `cred` into the account's `home` and record when. Call it inside
 /// [`credential_writes`].
 pub(crate) fn write_home(
@@ -288,6 +305,7 @@ pub(crate) fn reconcile_in_turn(
         (None, Some((h, _))) => {
             // Signed in from inside the harness: adopt it.
             store_vault_credential(db, vault, account_id, &h)?;
+            note_login_end(db, provider, account_id, &h);
             Ok(Some(h))
         }
         (Some(v), None) => {
@@ -313,6 +331,7 @@ pub(crate) fn reconcile_in_turn(
                     "harness rotated its credential; synced it back into the vault"
                 );
                 store_vault_credential(db, vault, account_id, &merged)?;
+                note_login_end(db, provider, account_id, &merged);
                 Ok(Some(merged))
             } else {
                 write_home(db, provider, account_id, home, &v, oauth)?;
@@ -617,6 +636,7 @@ impl OAuthRefresher {
         let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
         let access = s("access_token")
             .ok_or_else(|| CoreError::Invalid("refresh response has no access_token".into()))?;
+        let now = Utc::now();
         Ok(Exchange::Fresh(OAuthCredential {
             access_token: SecretString::new(access),
             // Providers that do not rotate refresh tokens omit them.
@@ -628,13 +648,14 @@ impl OAuthRefresher {
                 .or_else(|| old.id_token.clone()),
             // Out of range counts as missing: a 401 then renews the token.
             expires_at: crate::util::num(v.get("expires_in"))
-                .and_then(|secs| crate::util::secs_from(Utc::now(), secs)),
+                .and_then(|secs| crate::util::secs_from(now, secs)),
             account_ref: old.account_ref.clone(),
             plan_tier: old.plan_tier.clone(),
             // A refresh response may narrow the grant; otherwise keep what we had.
             scopes: OAuthCredential::parse_scope(v.get("scope").and_then(Value::as_str))
                 .or_else(|| old.scopes.clone()),
             email: old.email.clone(),
+            login_ends_at: crate::util::login_end_in(v.get("refresh_token_expires_in"), now),
         }))
     }
 
@@ -702,6 +723,7 @@ impl OAuthRefresher {
         };
         // Persist before anyone can use the rotated token.
         store_vault_credential(&self.db, &self.vault, account_id, &fresh)?;
+        note_login_end(&self.db, provider, account_id, &fresh);
         let home = account_home(&self.data_dir, provider, account_id);
         if home.exists() {
             let settings = self.settings.resolve(&self.config);

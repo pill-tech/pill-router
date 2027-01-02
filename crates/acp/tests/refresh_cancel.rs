@@ -62,6 +62,8 @@ struct Endpoint {
     /// Whether answers go out.
     open: watch::Sender<bool>,
     spent: Mutex<HashSet<String>>,
+    /// The `refresh_token_expires_in` of a renewal, if any.
+    login_ends_in: Mutex<Option<Value>>,
 }
 
 impl Endpoint {
@@ -74,6 +76,7 @@ impl Endpoint {
             received: watch::Sender::new(0),
             open: watch::Sender::new(false),
             spent: Mutex::default(),
+            login_ends_in: Mutex::default(),
         });
         let app = axum::Router::new()
             .route("/token", post(token))
@@ -146,14 +149,17 @@ async fn token(State(ep): State<Arc<Endpoint>>, body: String) -> (StatusCode, Js
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "invalid_grant"})),
         ),
-        _ => (
-            StatusCode::OK,
-            Json(json!({
+        _ => {
+            let mut pair = json!({
                 "access_token": format!("new-at-{n}"),
                 "refresh_token": format!("new-rt-{n}"),
                 "expires_in": 3600
-            })),
-        ),
+            });
+            if let Some(secs) = ep.login_ends_in.lock().clone() {
+                pair["refresh_token_expires_in"] = secs;
+            }
+            (StatusCode::OK, Json(pair))
+        }
     }
 }
 
@@ -652,6 +658,114 @@ async fn a_newer_home_copy_ends_the_block_of_a_rejected_renewal() {
         assert_eq!(in_vault(&e, provider), harness, "{provider}");
         assert_eq!(row(), ("pending".into(), None), "{provider}");
         assert_eq!(marker(), None, "{provider}");
+    }
+}
+
+/// What is stored of the login: when it began and its end.
+fn login(e: &Env) -> [Option<chrono::DateTime<chrono::Utc>>; 2] {
+    use pill_router_core::login_end::{META_ENDS, META_SIGNED_IN};
+    [META_SIGNED_IN, META_ENDS].map(|key| {
+        let at = e.db.account_meta(ID, key).unwrap();
+        at.map(|t| t.parse().unwrap())
+    })
+}
+
+#[tokio::test]
+async fn a_renewal_never_makes_a_login_last_longer() {
+    const DAY: i64 = 86_400;
+    let now = chrono::Utc::now();
+    let day = |n: i64| now + chrono::Duration::days(n);
+    // The stored end, what the renewal says, and the end stored after it
+    // (both in days from now).
+    for (stored, says, want) in [
+        (Some(20), Some(json!(30 * DAY)), Some(20)),
+        (Some(20), Some(json!(10 * DAY)), Some(10)),
+        (Some(20), None, Some(20)),
+        (None, Some(json!(10 * DAY)), Some(10)),
+        (None, None, None),
+        (Some(20), Some(json!(0)), Some(20)),
+        (Some(20), Some(json!(-DAY)), Some(20)),
+        (Some(20), Some(json!("soon")), Some(20)),
+        (None, Some(json!(1e30)), None),
+    ] {
+        let case = format!("{stored:?} {says:?}");
+        let ep = Endpoint::start(Reply::Rotate).await;
+        ep.answer();
+        *ep.login_ends_in.lock() = says;
+        let e = env_for(&ep, CLAUDE, 30);
+        e.db.record_login(ID, day(-5), stored.map(day)).unwrap();
+        let c = refresher(&e, &ep).fresh(ID).await.unwrap();
+        assert_eq!(tokens(&c), pair("new-at-1", "new-rt-1"), "{case}");
+        assert_eq!(in_vault(&e, CLAUDE), pair("new-at-1", "new-rt-1"), "{case}");
+        let [began, ends] = login(&e);
+        assert_eq!(began, Some(day(-5)), "{case}");
+        // A date from the answer is counted from when it came.
+        let off = ends.zip(want).map(|(at, n)| (at - day(n)).num_seconds());
+        assert_eq!(ends.is_some(), want.is_some(), "{case}");
+        assert!(off.is_none_or(|s| (0..120).contains(&s)), "{case}: {off:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_renewal_or_another_provider_leaves_the_login_end() {
+    let end = chrono::Utc::now() + chrono::Duration::days(9);
+    let ep = Endpoint::start(Reply::Reject).await;
+    ep.answer();
+    let e = env_for(&ep, CLAUDE, 30);
+    e.db.record_login(ID, end, Some(end)).unwrap();
+    refresher(&e, &ep).fresh(ID).await.unwrap_err();
+    assert_eq!(login(&e), [Some(end); 2]);
+    assert_eq!(e.db.login_ends(ID).unwrap(), None, "it needs a sign-in");
+
+    let ep = Endpoint::start(Reply::Rotate).await;
+    ep.answer();
+    *ep.login_ends_in.lock() = Some(json!(86_400));
+    let e = env_for(&ep, CODEX, 30);
+    refresher(&e, &ep).fresh(ID).await.unwrap();
+    assert_eq!(in_vault(&e, CODEX), pair("new-at-1", "new-rt-1"));
+    assert_eq!(login(&e), [None, None]);
+}
+
+/// A newer credential in the harness's file may name the end of the login;
+/// the router itself never writes that there.
+#[tokio::test]
+async fn an_adopted_credential_brings_its_login_end() {
+    let now = chrono::Utc::now();
+    let day = |n: i64| now + chrono::Duration::days(n);
+    for (stored, file, want) in [
+        (Some(20), json!(day(10).timestamp_millis()), Some(10)),
+        (Some(20), json!(day(30).timestamp_millis()), Some(20)),
+        (None, json!(day(10).timestamp_millis()), Some(10)),
+        (Some(20), json!(null), Some(20)),
+        (Some(20), json!(0), Some(20)),
+        (Some(20), json!("soon"), Some(20)),
+        (None, json!(day(-1).timestamp_millis()), None),
+        (None, json!(1e30), None),
+    ] {
+        let case = format!("{stored:?} {file}");
+        let ep = Endpoint::start(Reply::Unavailable).await;
+        let e = env_for(&ep, CLAUDE, 3600);
+        e.db.record_login(ID, day(-5), stored.map(day)).unwrap();
+        let home = e.home(CLAUDE, ID);
+        let mut rotated = credential("harness-at", "harness-rt", 7200);
+        rotated.login_ends_at = Some(day(1));
+        let path = materialize_credential(CLAUDE, &home, &rotated).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("refreshTokenExpiresAt"), "{text}");
+        let mut v: Value = serde_json::from_str(&text).unwrap();
+        v["claudeAiOauth"]["refreshTokenExpiresAt"] = file;
+        std::fs::write(&path, v.to_string()).unwrap();
+
+        refresher(&e, &ep).fresh(ID).await.unwrap();
+        let harness = pair("harness-at", "harness-rt");
+        assert_eq!(in_vault(&e, CLAUDE), harness, "{case}");
+        let [began, ends] = login(&e);
+        assert_eq!(began, Some(day(-5)), "{case}");
+        assert_eq!(
+            ends.map(|t| t.timestamp()),
+            want.map(|n| day(n).timestamp()),
+            "{case}"
+        );
     }
 }
 

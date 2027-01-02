@@ -67,6 +67,10 @@ async fn token(
     if code.ends_with("missing") {
         reply.as_object_mut().unwrap().remove("expires_in");
     }
+    // `ends=<JSON>`: what the answer says of the login's end.
+    if let Some((_, ends)) = code.split_once("ends=") {
+        reply["refresh_token_expires_in"] = serde_json::from_str(ends).unwrap();
+    }
     (StatusCode::OK, Json(reply))
 }
 
@@ -442,6 +446,77 @@ async fn a_sign_in_with_an_absurd_token_lifetime_completes() {
             // As when the provider sends no `expires_in`.
             assert_eq!(cred.expires_at, None, "{provider}");
         }
+    }
+}
+
+/// What is stored of the login of `id`: when it began, and its end.
+fn login(e: &Env, id: &str) -> [Option<chrono::DateTime<chrono::Utc>>; 2] {
+    use pill_router_core::login_end::{META_ENDS, META_SIGNED_IN};
+    [META_SIGNED_IN, META_ENDS].map(|key| {
+        let at = e.db.account_meta(id, key).unwrap();
+        at.map(|t| t.parse().unwrap())
+    })
+}
+
+#[tokio::test]
+async fn a_claude_code_sign_in_stores_when_its_login_ends() {
+    use pill_router_core::login_end::META_WARNED;
+    const DAYS_29: i64 = 29 * 86_400;
+    let (e, _base, _seen, settings) = setup().await;
+    let m = manager(&e, settings);
+    let provider = SubscriptionProvider::ClaudeCode;
+    let code = format!("ends={DAYS_29}");
+
+    let before = chrono::Utc::now();
+    let s = m.start_signin(provider, "new").await.unwrap();
+    let id = m
+        .complete_signin(&s.flow_id, &code)
+        .await
+        .unwrap()
+        .account_id;
+    let after = chrono::Utc::now();
+    let [began, ends] = login(&e, &id).map(Option::unwrap);
+    assert!(before <= began && began <= after, "{began}");
+    let lasts = chrono::Duration::seconds(DAYS_29);
+    assert!(before + lasts <= ends && ends <= after + lasts, "{ends}");
+
+    // Signed in again, each time without a usable date: the sign-in counts,
+    // and nothing of the login before it is left.
+    let mut last = began;
+    for bad in [
+        "", "null", "0", "-5", "1e30", "31622401", "\"soon\"", "true", "[9]",
+    ] {
+        e.db.set_account_meta(&id, META_WARNED, "2026-12-01T00:00:00Z")
+            .unwrap();
+        e.db.note_login_end(&id, ends).unwrap();
+        let s = m.start(provider, "new", Some(&id)).await.unwrap();
+        let code = match bad {
+            "" => "plain".to_string(),
+            _ => format!("ends={bad}"),
+        };
+        let r = m.complete_signin(&s.flow_id, &code).await.unwrap();
+        assert_eq!((r.account_id, r.status.as_str()), (id.clone(), "active"));
+        let [began, ends] = login(&e, &id);
+        assert!(began.unwrap() > last, "{bad}");
+        assert_eq!(ends, None, "{bad}");
+        assert_eq!(e.db.account_meta(&id, META_WARNED).unwrap(), None, "{bad}");
+        last = began.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn other_providers_store_no_login_end() {
+    let (e, _base, _seen, mut settings) = setup().await;
+    settings.antigravity.client_id = Some("ag-client".into());
+    settings.antigravity.client_secret = Some("ag-client-secret".into());
+    let m = manager(&e, settings);
+    for (provider, code) in [
+        (SubscriptionProvider::Codex, "ends=2505600"),
+        (SubscriptionProvider::Antigravity, "ag-ends=2505600"),
+    ] {
+        let s = m.start_signin(provider, "other").await.unwrap();
+        let r = m.complete_signin(&s.flow_id, code).await.unwrap();
+        assert_eq!(login(&e, &r.account_id), [None, None], "{provider}");
     }
 }
 

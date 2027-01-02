@@ -31,6 +31,8 @@ import {
   healthReason,
   httpOauthAllowed,
   latency,
+  loginEndsSoon,
+  loginEndsText,
   pct,
   plural,
   probeError,
@@ -510,6 +512,12 @@ export function AccountDrawer({
                   <dd className="num">{c.value}</dd>
                 </div>
               ))}
+              {a.login_ends ? (
+                <div>
+                  <dt>Login ends</dt>
+                  <dd className="num">{loginEndsText(a.login_ends)}</dd>
+                </div>
+              ) : null}
               <div>
                 <dt>24h</dt>
                 <dd className="num">
@@ -609,6 +617,13 @@ export function AccountDrawer({
                       onSignin(a)
                     }}>
                     Sign in
+                  </Button>
+                ) : loginEndsSoon(a.login_ends, now) ? (
+                  <Button className="btn btn-sm" aria-label={`Sign in again to ${name}`} onClick={() => {
+                      onClose()
+                      onSignin(a)
+                    }}>
+                    Sign in again
                   </Button>
                 ) : null}
                 <Button

@@ -33,7 +33,7 @@ use crate::usage::{
 };
 use crate::vault::{SecretKind, Vault};
 
-fn ts(t: DateTime<Utc>) -> String {
+pub(super) fn ts(t: DateTime<Utc>) -> String {
     t.to_rfc3339()
 }
 
@@ -102,7 +102,7 @@ fn forget_signed_out(c: &rusqlite::Connection) -> rusqlite::Result<i64> {
     Ok(read_portal_session_state(c)?.epoch)
 }
 
-fn parse_ts(s: &str) -> Option<DateTime<Utc>> {
+pub(super) fn parse_ts(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .ok()
         .map(|d| d.with_timezone(&Utc))
@@ -113,7 +113,7 @@ fn ts_sortable(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
 
-fn parse_opt(s: Option<String>) -> Option<DateTime<Utc>> {
+pub(super) fn parse_opt(s: Option<String>) -> Option<DateTime<Utc>> {
     s.as_deref().and_then(parse_ts)
 }
 
@@ -175,6 +175,39 @@ fn upsert_discovered_rows(
         )?;
     }
     Ok(())
+}
+
+/// [`Database::insert_activity_event`] on `c`, which may be in a transaction.
+pub(super) fn insert_activity(
+    c: &rusqlite::Connection,
+    ev: &NewActivityEvent,
+) -> rusqlite::Result<i64> {
+    let scrub = |s: &Option<String>| s.as_deref().map(scrub_str);
+    let detail = ev.detail.as_ref().map(|d| {
+        let mut d = d.clone();
+        redact_json(&mut d);
+        d.to_string()
+    });
+    c.execute(
+        "INSERT INTO activity_events(ts, kind, severity, provider, account_id, model, target, summary, detail_json)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            ts_sortable(ev.ts),
+            ev.kind.as_str(),
+            ev.severity.as_str(),
+            scrub(&ev.provider),
+            scrub(&ev.account_id),
+            scrub(&ev.model),
+            scrub(&ev.target),
+            scrub_str(&ev.summary),
+            detail,
+        ],
+    )?;
+    let id = c.last_insert_rowid();
+    if id % ACTIVITY_PRUNE_EVERY == 0 {
+        prune_activity(c, MAX_ACTIVITY_EVENTS)?;
+    }
+    Ok(id)
 }
 
 /// Delete all but the newest `keep` activity events (by id).
@@ -2476,34 +2509,7 @@ impl Database {
     /// [`MAX_ACTIVITY_EVENTS`] rows (checked every [`ACTIVITY_PRUNE_EVERY`]
     /// inserts). Returns the new row's id.
     pub fn insert_activity_event(&self, ev: &NewActivityEvent) -> CoreResult<i64> {
-        let scrub = |s: &Option<String>| s.as_deref().map(scrub_str);
-        let detail = ev.detail.as_ref().map(|d| {
-            let mut d = d.clone();
-            redact_json(&mut d);
-            d.to_string()
-        });
-        self.with(|c| {
-            c.execute(
-                "INSERT INTO activity_events(ts, kind, severity, provider, account_id, model, target, summary, detail_json)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                params![
-                    ts_sortable(ev.ts),
-                    ev.kind.as_str(),
-                    ev.severity.as_str(),
-                    scrub(&ev.provider),
-                    scrub(&ev.account_id),
-                    scrub(&ev.model),
-                    scrub(&ev.target),
-                    scrub_str(&ev.summary),
-                    detail,
-                ],
-            )?;
-            let id = c.last_insert_rowid();
-            if id % ACTIVITY_PRUNE_EVERY == 0 {
-                prune_activity(c, MAX_ACTIVITY_EVENTS)?;
-            }
-            Ok(id)
-        })
+        self.with(|c| insert_activity(c, ev))
     }
 
     /// Delete all but the newest `keep` activity events. Returns how many went.

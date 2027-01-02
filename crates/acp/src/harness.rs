@@ -329,6 +329,10 @@ pub fn read_home_credential(
                 plan_tier: s(o.get("subscriptionType")),
                 scopes: string_list(o.get("scopes")),
                 email: None,
+                login_ends_at: crate::util::login_end_at(
+                    o.get("refreshTokenExpiresAt"),
+                    chrono::Utc::now(),
+                ),
             }
         }
         SubscriptionProvider::Codex => {
@@ -344,6 +348,7 @@ pub fn read_home_credential(
                 plan_tier: None,
                 scopes: None,
                 email: None,
+                login_ends_at: None,
             }
         }
         SubscriptionProvider::Antigravity => {
@@ -362,6 +367,7 @@ pub fn read_home_credential(
                 plan_tier: None,
                 scopes: string_list(v.get("scopes")),
                 email: None,
+                login_ends_at: None,
             }
         }
     };
@@ -2150,6 +2156,7 @@ async fn run_antigravity_renewal(
         scopes: OAuthCredential::parse_scope(v.get("scope").and_then(Value::as_str))
             .or_else(|| cred.scopes.clone()),
         email: cred.email.clone(),
+        login_ends_at: None,
     };
     // Written straight into the home so the harness sees the new token
     // (and keeps the client that issued the grant, even if Google rotated
@@ -3208,6 +3215,7 @@ mod tests {
             plan_tier: None,
             scopes: None,
             email: None,
+            login_ends_at: None,
         };
         let p = materialize_credential(SubscriptionProvider::ClaudeCode, d.path(), &cred).unwrap();
         let v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
@@ -3529,6 +3537,7 @@ mod tests {
             plan_tier: Some("max".into()),
             scopes: None,
             email: None,
+            login_ends_at: None,
         };
         for p in [
             SubscriptionProvider::ClaudeCode,

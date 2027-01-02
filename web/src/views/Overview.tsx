@@ -7,7 +7,7 @@ import { AccountList, EstChip, ProviderHead, plansName, type RowAction } from ".
 import { BlockError, Empty, ReloadNotice, Skel, Stamp } from "../components/ui"
 import { modelBreakerOpen, routesServedBy } from "../lib/breakers"
 import { backAt, isExcluded, isResting, laneAccounts, laneOfModel, leadSentence, poolOfSeat, poolQuotaKnown, providerDomId, providerKey, providerLabel, snapshotOf, stripUnlock } from "../lib/capacity"
-import { HEALTH_REASON_WORD, accountName, healthReason, hours, pct, plural, providerShort, ratioPct, usd, when } from "../lib/format"
+import { HEALTH_REASON_WORD, accountName, healthReason, hours, loginEndsText, pct, plural, providerShort, ratioPct, usd, when } from "../lib/format"
 import { domainKey, drainedDomains, isHealthAttention, type DomainDrain } from "../lib/health"
 import { focusRecommendation, scheduledAt } from "../lib/resets"
 import { useNow, useResource } from "../lib/resource"
@@ -49,7 +49,8 @@ export function domainLine(d: Pick<DomainDrain, "domain" | "plan_tier" | "count"
 
 /**
  * At most `max` alerts, most urgent first: out-of-credit APIs, accounts that need a sign-in, accounts to
- * verify, low credit, drained Workspace domains and broken accounts, locked accounts, then suspect accounts.
+ * verify, low credit, drained Workspace domains and broken accounts, Claude logins that end soon (they still work), locked accounts,
+ * then suspect accounts.
  * Several accounts in the same state share one alert; a drained domain is one alert, never one per seat.
  * Health alerts come from the `account_health` and `tenant_drain` items only, never from a bare count. A seat is left
  * to its domain's alert only while it is one of that domain's drained seats; an excluded account is never "locked".
@@ -69,6 +70,13 @@ export function overviewAlerts(ov: OverviewResponse, snapshot: PoolCapacitySnaps
   else if (signin.length > 1) out.push({ key: "signin", rank: 1, text: `${signin.length} accounts need sign-in`, to: "/accounts", action: "Open accounts" })
   if (verify.length === 1) out.push({ key: "verify", rank: 2, text: `${name(verify[0]!)} needs verification`, to: "/accounts", action: "Open accounts" })
   else if (verify.length > 1) out.push({ key: "verify", rank: 2, text: `${verify.length} accounts need verification`, to: "/accounts", action: "Open accounts" })
+  const ending = flags.find((a) => a.kind === "logins_ending")
+  if (ending && ending.accounts.length > 0) {
+    const [id, ...rest] = ending.accounts
+    const alert = { key: "logins", rank: 3.7, detail: loginEndsText(ending) }
+    if (rest.length === 0) out.push({ ...alert, text: `${name(id!)} login ends soon`, to: `/accounts?signin=${encodeURIComponent(id!)}`, action: "Sign in again" })
+    else out.push({ ...alert, text: `${ending.accounts.length} Claude logins end soon`, to: "/accounts", action: "Open accounts" })
+  }
   // A drained domain is one alert, and its drained seats get none of their own. A seat whose domain recovered keeps
   // its own alert, even while it names that domain.
   const drained = drainedDomains(ov.summary)

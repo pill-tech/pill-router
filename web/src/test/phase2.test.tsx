@@ -515,7 +515,7 @@ describe("activity log", () => {
     await waitFor(() => {
       const items = within(list).getAllByRole("listitem")
       expect(items.length).toBeGreaterThan(0)
-      for (const li of items) expect(li).toHaveTextContent(/signed in|verified/)
+      for (const li of items) expect(li).toHaveTextContent(/signed in|verified|logins end/)
     })
     expect(text()).not.toMatch(JARGON)
   })

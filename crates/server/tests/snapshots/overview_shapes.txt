@@ -54,6 +54,10 @@
 /api/overview.accounts[].last_checked_at
 /api/overview.accounts[].last_error
 /api/overview.accounts[].lock
+/api/overview.accounts[].login_ends
+/api/overview.accounts[].login_ends.earliest
+/api/overview.accounts[].login_ends.estimated
+/api/overview.accounts[].login_ends.latest
 /api/overview.accounts[].model_locks
 /api/overview.accounts[].needs_signin
 /api/overview.accounts[].plan_details
@@ -256,6 +260,10 @@
 /api/quotas.accounts[].last_checked_at
 /api/quotas.accounts[].last_error
 /api/quotas.accounts[].lock
+/api/quotas.accounts[].login_ends
+/api/quotas.accounts[].login_ends.earliest
+/api/quotas.accounts[].login_ends.estimated
+/api/quotas.accounts[].login_ends.latest
 /api/quotas.accounts[].model_locks
 /api/quotas.accounts[].needs_signin
 /api/quotas.accounts[].plan_details

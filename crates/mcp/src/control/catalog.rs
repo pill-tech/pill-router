@@ -207,6 +207,12 @@ impl ControlPlane {
             Some((_, why)) => ("error".to_string(), Some(why)),
             None => (status, rec.as_ref().and_then(|r| r.last_error.clone())),
         };
+        // When a Claude Code account has to be signed in again.
+        let login_ends = if acct.provider == SubscriptionProvider::ClaudeCode && !needs_signin {
+            self.db.login_ends(id)?
+        } else {
+            None
+        };
         Ok(json!({
             "id": acct.id,
             "provider": acct.provider,
@@ -233,6 +239,7 @@ impl ControlPlane {
             "direct_problem": direct_problem,
             "last_checked_at": rec.as_ref().and_then(|r| r.last_checked_at),
             "credential_expires_at": rec.as_ref().and_then(|r| r.credential_expires_at),
+            "login_ends": login_ends,
             "buckets": quota.as_ref().map(|q| q.buckets.clone()).unwrap_or_default(),
             "lock": lock,
             "model_locks": model_locks,

@@ -8,12 +8,13 @@
 //! [`MAX_ACTIVITY_EVENTS`] rows. Summaries are built here, in plain words:
 //! no raw upstream payloads, internal jargon or lock codes.
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Datelike, Duration, Utc};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 
+use crate::login_end::LoginEnds;
 use crate::routing::RoutingPriority;
 use crate::storage::Database;
 
@@ -56,7 +57,8 @@ pub enum ActivityEventKind {
     ResetRedeemed,
     /// No subscription account could serve, so a paid API did.
     PaidApiSpill,
-    /// An account needs signing in again, or finished signing in.
+    /// An account needs signing in again, or finished signing in, or logins
+    /// end soon.
     SigninAlert,
     /// An operator changed an account (priority, on/off).
     AccountControl,
@@ -566,6 +568,23 @@ pub fn summary_signed_in(label: &str) -> String {
     format!("{} is signed in and ready", trimmed(label))
 }
 
+/// The logins of `count` Claude Code accounts end soon.
+pub fn summary_logins_end(count: usize, ends: &LoginEnds) -> String {
+    let (from, to) = (ends.earliest, ends.latest);
+    let days = if from.date_naive() == to.date_naive() {
+        to.format("%-d %b").to_string()
+    } else if (from.year(), from.month()) == (to.year(), to.month()) {
+        format!("{}–{}", from.day(), to.format("%-d %b"))
+    } else {
+        format!("{} – {}", from.format("%-d %b"), to.format("%-d %b"))
+    };
+    format!(
+        "{count} Claude login{} {days}{}",
+        if count == 1 { " ends" } else { "s end" },
+        if ends.estimated { " (estimated)" } else { "" }
+    )
+}
+
 /// An operator changed an account's routing priority.
 pub fn summary_priority_changed(label: &str, priority: RoutingPriority) -> String {
     match priority {
@@ -614,6 +633,39 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc)
             + Duration::seconds(secs)
+    }
+
+    #[test]
+    fn a_login_summary_names_its_days() {
+        let say = |count, from: &str, to: &str, estimated| {
+            let at = |d: &str| format!("{d}T12:00:00Z").parse().unwrap();
+            let ends = LoginEnds {
+                earliest: at(from),
+                latest: at(to),
+                estimated,
+            };
+            summary_logins_end(count, &ends)
+        };
+        for (got, want) in [
+            (
+                say(29, "2027-01-09", "2027-01-14", true),
+                "29 Claude logins end 9–14 Jan (estimated)",
+            ),
+            (
+                say(1, "2027-01-09", "2027-01-12", false),
+                "1 Claude login ends 9–12 Jan",
+            ),
+            (
+                say(2, "2026-12-30", "2027-01-02", false),
+                "2 Claude logins end 30 Dec – 2 Jan",
+            ),
+            (
+                say(2, "2027-01-09", "2027-01-09", false),
+                "2 Claude logins end 9 Jan",
+            ),
+        ] {
+            assert_eq!(got, want);
+        }
     }
 
     #[test]

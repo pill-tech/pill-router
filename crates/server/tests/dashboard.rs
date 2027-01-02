@@ -1719,6 +1719,12 @@ async fn without_estimates_nothing_new_is_said() {
     let h = harness().await;
     workspace_seat(&h);
     let check = |text: &str| {
+        // The end of a login is an estimate of its own, not one of a quota.
+        let mut v: Value = serde_json::from_str(text).unwrap();
+        for a in v["accounts"].as_array_mut().into_iter().flatten() {
+            a.as_object_mut().unwrap().remove("login_ends");
+        }
+        let text = v.to_string();
         for key in [
             "estimate",
             "quota_estimated",

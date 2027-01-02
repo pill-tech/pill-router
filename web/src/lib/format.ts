@@ -1,4 +1,4 @@
-import type { Account, AccountHealth, Dialect, HealthReason, HealthState, ProbeErrorClass, Provider, Strategy } from "../api/types"
+import type { Account, AccountHealth, Dialect, HealthReason, HealthState, LoginEnds, ProbeErrorClass, Provider, Strategy } from "../api/types"
 
 export const PROVIDERS: Provider[] = ["claude_code", "codex", "antigravity", "muse", "grok"]
 
@@ -232,6 +232,24 @@ export function weekday(d: Date): string {
 export function dayMonth(iso: string | null | undefined): string {
   if (!iso) return "—"
   return DAYMONTH.format(new Date(iso))
+}
+
+/** `9–12 Jan`, `30 Dec – 2 Jan`, or one day. */
+export function daySpan(from: string, to: string): string {
+  const [a, b] = [new Date(from), new Date(to)]
+  const [first, last] = [DAYMONTH.format(a), DAYMONTH.format(b)]
+  if (first === last) return last
+  return a.getMonth() === b.getMonth() ? `${a.getDate()}–${last}` : `${first} – ${last}`
+}
+
+/** `9–12 Jan · estimated` */
+export function loginEndsText(e: LoginEnds): string {
+  return e.estimated ? `${daySpan(e.earliest, e.latest)} · estimated` : daySpan(e.earliest, e.latest)
+}
+
+/** Whether it is time to sign in again: a week before the soonest the login may end, as the router counts it. */
+export function loginEndsSoon(e: LoginEnds | null | undefined, now: number): boolean {
+  return !!e && Date.parse(e.earliest) - now <= 7 * 86_400_000
 }
 
 export function accountName(id: string, accounts: Account[] | undefined): string {

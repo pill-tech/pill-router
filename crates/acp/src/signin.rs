@@ -1459,6 +1459,7 @@ impl SigninManager {
             plan_tier,
             scopes: OAuthCredential::parse_scope(v.get("scope").and_then(Value::as_str)),
             email,
+            login_ends_at: crate::util::login_end_in(v.get("refresh_token_expires_in"), now),
         })
     }
 
@@ -1748,7 +1749,7 @@ impl SigninManager {
             self.db
                 .upsert_account(account_id, provider, label, "pending")?;
             if let Some(c) = cred {
-                self.store_identity(account_id, c, hosted_domain, false)?;
+                self.store_identity(provider, account_id, c, hosted_domain, false)?;
             }
             Ok(())
         })
@@ -1780,7 +1781,7 @@ impl SigninManager {
             if let Some(c) = cred {
                 // Read before the new credential replaces the old one.
                 let same_identity = self.same_identity(provider, id, c);
-                self.store_identity(id, c, hosted_domain, same_identity)?;
+                self.store_identity(provider, id, c, hosted_domain, same_identity)?;
             }
             // The fresh credential lifts the sign-in block and any quota lock.
             self.pool.quotas().set_flags(id, Some(false), None);
@@ -1793,16 +1794,22 @@ impl SigninManager {
         })?
     }
 
-    /// The credential, whose it is, and the end of a verification latch.
+    /// The credential, when its login ends (Claude Code), whose it is, and the
+    /// end of a verification latch.
     /// Inside [`credential_writes`](crate::credentials::credential_writes).
     fn store_identity(
         &self,
+        provider: SubscriptionProvider,
         account_id: &str,
         cred: &OAuthCredential,
         hosted_domain: Option<&str>,
         same_identity: bool,
     ) -> AcpResult<()> {
         crate::credentials::store_vault_credential(&self.db, &self.vault, account_id, cred)?;
+        if provider == SubscriptionProvider::ClaudeCode {
+            self.db
+                .record_login(account_id, Utc::now(), cred.login_ends_at)?;
+        }
         self.record_identity(
             account_id,
             cred.email.as_deref(),

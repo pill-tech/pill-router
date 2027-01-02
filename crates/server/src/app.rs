@@ -1663,9 +1663,9 @@ async fn sleep_unless_stopped(d: Duration, stop: &mut watch::Receiver<bool>) -> 
     }
 }
 
-/// Minute-by-minute upkeep: usage study compaction and the sweep of homes
-/// without an account (at start and hourly), affinity, signature and
-/// idle-session pruning. A chore that panics is over until its next turn, and
+/// Minute-by-minute upkeep: usage study compaction, the warning of logins
+/// that end soon and the sweep of homes without an account (at start and
+/// hourly), affinity, signature and idle-session pruning. A chore that panics is over until its next turn, and
 /// the others run all the same.
 fn spawn_maintenance(
     services: &Services,
@@ -1686,6 +1686,12 @@ fn spawn_maintenance(
                 let (study, now) = (db.clone(), pool.now());
                 blocking_chore("compacting the usage study", move || {
                     compact_usage_study(&study, now)
+                })
+                .await;
+                let (logins, pool) = (db.clone(), pool.clone());
+                let accounts = config.clone();
+                blocking_chore("warning of logins that end soon", move || {
+                    warn_of_login_ends(&logins, &accounts, &pool)
                 })
                 .await;
                 // By the real time, as file times are.
@@ -1741,6 +1747,23 @@ fn spawn_maintenance(
             .await;
         }
     })
+}
+
+/// Warn, in the activity log, of Claude Code logins that end soon. An account
+/// that is off, or needs a sign-in already, is left out.
+fn warn_of_login_ends(db: &Database, config: &ConfigStore, pool: &ModelPoolRouter) {
+    let needs_signin = |id: &str| pool.quotas().get(id).is_some_and(|q| q.needs_signin);
+    let cfg = config.current();
+    let ids = cfg
+        .accounts
+        .iter()
+        .filter(|a| a.enabled && a.provider == SubscriptionProvider::ClaudeCode)
+        .filter(|a| !needs_signin(&a.id))
+        .map(|a| a.id.clone())
+        .collect();
+    if let Err(e) = db.warn_of_login_ends(pool.now(), &ids) {
+        tracing::warn!(error = %e, "could not warn of logins that end soon");
+    }
 }
 
 /// Run a chore of [`spawn_maintenance`] on the blocking pool, where a panic
@@ -3330,6 +3353,64 @@ mod tests {
         }
         stop.send(true).unwrap();
         task.await.unwrap();
+    }
+
+    /// At start, once, and only for accounts that are on and signed in.
+    #[tokio::test]
+    async fn the_maintenance_warns_of_logins_that_end_soon() {
+        use pill_router_core::events::{ActivityQuery, ActivitySeverity};
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().display().to_string();
+        let account = |id: &str, provider: &str, enabled: bool| {
+            format!("[[accounts]]\nid = \"{id}\"\nprovider = \"{provider}\"\nenabled = {enabled}\n")
+        };
+        let cfg = RouterConfig::parse(&format!(
+            "[server]\ndata_dir = {data_dir:?}\n{}{}{}{}",
+            account("on", "claude_code", true),
+            account("off", "claude_code", false),
+            account("out", "claude_code", true),
+            account("other", "codex", true),
+        ))
+        .unwrap();
+        let config = ConfigStore::new(cfg, None).unwrap();
+        let services = bootstrap(
+            config.clone(),
+            pill_router_core::system_clock(),
+            Some(MasterKey::generate()),
+        )
+        .unwrap();
+        let db = &services.db;
+        let now = chrono::Utc::now();
+        let cred = pill_router_core::OAuthCredential {
+            access_token: "t".into(),
+            ..Default::default()
+        };
+        for a in &config.current().accounts {
+            db.ensure_account(&a.id, a.provider, "").unwrap();
+            db.set_account_credential(&services.vault, &a.id, &cred.to_secret(), None)
+                .unwrap();
+            db.record_login(&a.id, now, Some(now + chrono::Duration::days(5)))
+                .unwrap();
+        }
+        let mut q = AccountQuota::new("out", SubscriptionProvider::ClaudeCode, now);
+        q.needs_signin = true;
+        services.pool.quotas().upsert(q);
+
+        for _ in 0..2 {
+            let (_stop, stopped) = watch::channel(true);
+            spawn_maintenance(&services, &config, stopped)
+                .await
+                .unwrap();
+        }
+        let page = db.query_activity_events(&ActivityQuery::default()).unwrap();
+        let warnings: Vec<_> = page
+            .events
+            .iter()
+            .filter(|e| e.severity == ActivitySeverity::Warn)
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let detail = warnings[0].detail.as_ref().unwrap();
+        assert_eq!(detail["accounts"], json!(["on"]));
     }
 
     fn panic_fixture() -> (tempfile::TempDir, ConfigStore, Services) {

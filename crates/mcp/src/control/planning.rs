@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use pill_router_core::SubscriptionProvider;
 use pill_router_core::config::RouterConfig;
+use pill_router_core::login_end::LoginEnds;
 use pill_router_core::routing::{PlannedTierKind, TierTarget, account_key};
 use pill_router_core::storage::RedemptionRecord;
 use pill_router_core::usage::UsageTotals;
@@ -353,6 +354,7 @@ impl ControlPlane {
         // Attention flags.
         let t = Instant::now();
         let mut attention = Vec::new();
+        let mut logins_ending = Vec::new();
         for a in &cfg.accounts {
             if !a.enabled {
                 continue;
@@ -366,6 +368,12 @@ impl ControlPlane {
             if v["validation_required"].as_bool() == Some(true) {
                 attention.push(json!({"kind": "validation_required", "account_id": a.id, "provider": a.provider}));
             }
+            if let Ok(Some(ends)) =
+                serde_json::from_value::<Option<LoginEnds>>(v["login_ends"].clone())
+                && ends.soon(now)
+            {
+                logins_ending.push((a.id.as_str(), ends));
+            }
             // An excluded account is never flagged as locked: account health
             // flags a broken one, `direct_problem` is on the account itself.
             if self.router.locks().get(&account_key(&a.id), now).is_some()
@@ -375,6 +383,19 @@ impl ControlPlane {
                 attention
                     .push(json!({"kind": "locked", "account_id": a.id, "provider": a.provider}));
             }
+        }
+        // One flag for all Claude Code logins that end soon. They still
+        // work, so no count of accounts that need something includes them.
+        if let Some(ends) = LoginEnds::spanning(logins_ending.iter().map(|(_, e)| *e)) {
+            let ids: Vec<&str> = logins_ending.iter().map(|(id, _)| *id).collect();
+            attention.push(json!({
+                "kind": "logins_ending",
+                "provider": SubscriptionProvider::ClaudeCode,
+                "accounts": ids,
+                "earliest": ends.earliest,
+                "latest": ends.latest,
+                "estimated": ends.estimated,
+            }));
         }
         // Account health: one `account_health` flag per enabled suspect or
         // broken account, one `tenant_drain` flag per drained Workspace

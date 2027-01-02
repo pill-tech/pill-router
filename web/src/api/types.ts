@@ -62,6 +62,14 @@ export interface AccountGrant {
   effective_mode: EffectiveConsume
 }
 
+/** When a Claude Code login ends: at some moment of this range. Only signing in again starts another. */
+export interface LoginEnds {
+  earliest: Iso
+  latest: Iso
+  /** Counted from the sign-in: Anthropic gave no date. */
+  estimated: boolean
+}
+
 /** How eagerly the router draws on an account. `rest` takes no requests at all. */
 export type RoutingPriority = "use_first" | "normal" | "save_for_last" | "rest"
 
@@ -88,6 +96,8 @@ export interface Account {
   direct_problem?: "cli_too_old" | "bad_sign_in_file" | null
   last_checked_at: Iso | null
   credential_expires_at: Iso | null
+  /** Null on an account that needs a sign-in, and for every provider but Claude Code. Missing on older routers. */
+  login_ends?: LoginEnds | null
   buckets: QuotaBucket[]
   lock: QuotaLock | null
   model_locks?: ModelQuotaLock[]
@@ -242,12 +252,16 @@ export type TenantDrainAttention = {
   since: Iso
 }
 
+/** All enabled accounts whose Claude Code login ends soon, as one item. They still work, so no count includes them. */
+export type LoginsEndingAttention = LoginEnds & { kind: "logins_ending"; provider: Provider; accounts: string[] }
+
 export type Attention =
   | AccountAttention
   | { kind: "grant_expiring"; grant_id: string; account_id: string; expires_at: Iso }
   | CreditAttention
   | HealthAttention
   | TenantDrainAttention
+  | LoginsEndingAttention
 
 export interface ModelPool {
   model: string

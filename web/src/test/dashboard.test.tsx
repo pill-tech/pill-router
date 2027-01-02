@@ -901,12 +901,12 @@ describe("Overview alerts", () => {
   test("the full alert list is one click away", async () => {
     const user = userEvent.setup()
     render(<Overview />)
-    const more = await screen.findByRole("button", { name: "Show 2 more alerts" })
+    const more = await screen.findByRole("button", { name: "Show 3 more alerts" })
     expect(more).toHaveAttribute("aria-expanded", "false")
     const attn = () => document.querySelectorAll(".attn[role=alert]").length
     expect(attn()).toBe(3)
     await user.click(more)
-    await waitFor(() => expect(attn()).toBe(5))
+    await waitFor(() => expect(attn()).toBe(6))
     const fewer = screen.getByRole("button", { name: "Show fewer alerts" })
     expect(fewer).toHaveAttribute("aria-expanded", "true")
     await user.click(fewer)
@@ -918,11 +918,11 @@ describe("Overview alerts", () => {
     const scroll = vi.spyOn(Element.prototype, "scrollIntoView")
     try {
       render(<Overview />)
-      const toggle = await screen.findByRole("button", { name: "Show 2 more alerts" })
+      const toggle = await screen.findByRole("button", { name: "Show 3 more alerts" })
       const attn = () => document.querySelectorAll(".attn[role=alert]").length
       toggle.focus()
       await user.keyboard("{Enter}")
-      await waitFor(() => expect(attn()).toBe(5))
+      await waitFor(() => expect(attn()).toBe(6))
       expect(toggle).toHaveAttribute("aria-expanded", "true")
       expect(toggle).toHaveAccessibleName("Show fewer alerts")
       expect(toggle).toHaveFocus()
@@ -967,8 +967,8 @@ describe("Overview alerts", () => {
     const ov = await demoFetch<OverviewResponse>("GET", "/api/overview")
     const alerts = overviewAlerts(ov, ov.capacity!, [])
     expect(alerts.shown.map((a) => a.text)).toEqual(["3 accounts need sign-in", "Antigravity Ultra #2 needs verification", "Whole domain out"])
-    // The never-served seat and the locked accounts wait behind the more urgent three.
-    expect(alerts.more).toBe(2)
+    // The never-served seat, the logins that end soon and the locked accounts wait behind the more urgent three.
+    expect(alerts.more).toBe(3)
     render(<Overview />)
     const advice = await screen.findByRole("region", { name: "Reset advice" })
     expect(advice).toHaveTextContent("Use Week restart on OpenAI Pro #1 now")

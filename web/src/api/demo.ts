@@ -14,7 +14,7 @@ import {
   runwayFor,
   tierWeight,
 } from "../lib/capacity"
-import { PROVIDERS, capSkip, healthReason, httpOauthAllowed, laneName, providerName } from "../lib/format"
+import { PROVIDERS, capSkip, daySpan, healthReason, httpOauthAllowed, laneName, loginEndsSoon, providerName } from "../lib/format"
 import { runwayLabel, sortRunway } from "../lib/runway"
 import { ApiError, networkError } from "./errors"
 import type {
@@ -54,6 +54,7 @@ import type {
   HourOutcome,
   HourPoint,
   LaneState,
+  LoginEnds,
   McpTokenRecord,
   DiscoveredSourceKind,
   ModelGroupCapacity,
@@ -124,6 +125,8 @@ interface Seed {
   hardLockH?: number
   priority?: RoutingPriority
   planDetails?: PlanDetails
+  /** Days since a Claude Code sign-in, whose end is then estimated. By default Anthropic gave a date weeks away. */
+  signedInDaysAgo?: number
 }
 
 const fam = (used: { cg5: number; cg7: number; g5: number; g7: number }, h: { cg5: number; cg7: number; g5: number; g7: number }) => [
@@ -153,14 +156,14 @@ const AG_FLEET: Seed[] = Array.from({ length: 14 }, (_, i): Seed => {
 })
 
 const SEEDS: Seed[] = [
-  { id: "cc-max-1", provider: "claude_code", label: "Claude Max #1", plan: "max_20x", buckets: [bucket("five_hour", 34, 2.17), bucket("seven_day", 72, 117), bucket("scoped_weekly:fable", 80, 117, { allowance_of_weekly: 0.5 })] },
+  { id: "cc-max-1", provider: "claude_code", label: "Claude Max #1", plan: "max_20x", signedInDaysAgo: 23, buckets: [bucket("five_hour", 34, 2.17), bucket("seven_day", 72, 117), bucket("scoped_weekly:fable", 80, 117, { allowance_of_weekly: 0.5 })] },
   // Low: a nearly spent week, used first to finish it off.
   { id: "cc-max-2", provider: "claude_code", label: "Claude Max #2", plan: "max_20x", priority: "use_first", buckets: [bucket("five_hour", 58, 3.67), bucket("seven_day", 96, 40), bucket("scoped_weekly:fable", 97, 40, { allowance_of_weekly: 0.5 })] },
   // Stale: last polled 40 minutes ago. Saved for last.
-  { id: "cc-max-3", provider: "claude_code", label: "Claude Max #3", plan: "max_20x", priority: "save_for_last", http: true, checkedH: -0.67, buckets: [bucket("five_hour", 12, 4.83), bucket("seven_day", 49, 141), bucket("scoped_weekly:fable", 66, 141, { allowance_of_weekly: 0.5 })] },
+  { id: "cc-max-3", provider: "claude_code", label: "Claude Max #3", plan: "max_20x", priority: "save_for_last", http: true, checkedH: -0.67, signedInDaysAgo: 22, buckets: [bucket("five_hour", 12, 4.83), bucket("seven_day", 49, 141), bucket("scoped_weekly:fable", 66, 141, { allowance_of_weekly: 0.5 })] },
   { id: "cc-max-4", provider: "claude_code", label: "Claude Max #4", plan: "max_20x", signin: true },
   // Scoped divergence: the Opus weekly is spent while the general week and Sonnet are healthy.
-  { id: "cc-max-5", provider: "claude_code", label: "Claude Max #5", plan: "max_20x", buckets: [bucket("five_hour", 64, 1.08), bucket("seven_day", 35, 160), bucket("scoped_weekly:omelette", 100, 61, { allowance_of_weekly: 0.5 }), bucket("scoped_weekly:sonnet", 40, 160, { allowance_of_weekly: 0.5 }), bucket("scoped_weekly:fable", 75, 160, { allowance_of_weekly: 0.5 })] },
+  { id: "cc-max-5", provider: "claude_code", label: "Claude Max #5", plan: "max_20x", signedInDaysAgo: 21, buckets: [bucket("five_hour", 64, 1.08), bucket("seven_day", 35, 160), bucket("scoped_weekly:omelette", 100, 61, { allowance_of_weekly: 0.5 }), bucket("scoped_weekly:sonnet", 40, 160, { allowance_of_weekly: 0.5 }), bucket("scoped_weekly:fable", 75, 160, { allowance_of_weekly: 0.5 })] },
   // Trapped capacity: a full 5h window over half a week, next to a spent week. Nothing on Codex is usable now.
   { id: "codex-pro-1", provider: "codex", label: "OpenAI Pro #1", plan: "pro", buckets: [bucket("five_hour", 100, 2.33), bucket("seven_day", 50, 139)] },
   { id: "codex-pro-2", provider: "codex", label: "OpenAI Pro #2", plan: "pro", buckets: [bucket("five_hour", 0, 4.5), bucket("seven_day", 100, 30)] },
@@ -925,6 +928,7 @@ const EVENT_SEEDS: EventSeed[] = [
   { h: -8, kind: "account_switch", severity: "info", provider: "codex", account_id: "codex-pro-1", model: "gpt-6-astra", summary: "Switched gpt-6-astra from OpenAI Pro #2 to OpenAI Pro #1" },
   { h: -7, kind: "paid_api_spill", severity: "warn", provider: "anthropic-api", model: "claude-opus-5-5", target: "api:anthropic-api", summary: "No subscription account could serve claude-opus-5-5, so paid API Anthropic API took over" },
   { h: -6, kind: "signin_alert", severity: "warn", provider: "claude_code", account_id: "cc-max-4", summary: "Claude Max #4 needs to be signed in again" },
+  { h: -5.5, kind: "signin_alert", severity: "warn", provider: "claude_code", summary: `3 Claude logins end ${daySpan(at(24 * 4), at(24 * 9))} (estimated)` },
   { h: -5, kind: "quota_lock", severity: "warn", provider: "codex", account_id: "codex-pro-1", model: "gpt-6-astra", summary: "OpenAI Pro #1 reached its limit for gpt-6-astra; paused for now" },
   { h: -5, kind: "account_health", severity: "error", provider: "antigravity", account_id: "ag-ultra-10", summary: "Antigravity Ultra #10: broken (Whole domain out)", detail: { state: "broken", reason: "TENANT_DRAIN", previous_state: "healthy", previous_reason: null, domain: DRAIN_DOMAIN } },
   { h: -4.8, kind: "account_health", severity: "error", provider: "antigravity", account_id: "ag-ultra-11", summary: "Antigravity Ultra #11: broken (Whole domain out)", detail: { state: "broken", reason: "TENANT_DRAIN", previous_state: "healthy", previous_reason: null, domain: DRAIN_DOMAIN } },
@@ -989,6 +993,30 @@ function monthKey() {
   return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`
 }
 
+/** When a Claude Code login ends, as the router reads it: the date Anthropic gave, or 27 to 30 days after the sign-in. */
+function demoLoginEnds(s: Pick<Seed, "provider" | "signin" | "signedInDaysAgo">): LoginEnds | null {
+  if (s.provider !== "claude_code" || s.signin) return null
+  const ago = s.signedInDaysAgo
+  return ago === undefined ? { earliest: at(24 * 23), latest: at(24 * 26), estimated: false } : { earliest: at(24 * (27 - ago)), latest: at(24 * (30 - ago)), estimated: true }
+}
+
+/** The one alert item for every enabled account whose login ends soon. */
+function loginsEnding(accounts: Account[]): Attention[] {
+  const soon = accounts.filter((a) => a.enabled && loginEndsSoon(a.login_ends, Date.now()))
+  const ends = soon.map((a) => a.login_ends!)
+  if (!ends.length) return []
+  return [
+    {
+      kind: "logins_ending",
+      provider: "claude_code",
+      accounts: soon.map((a) => a.id),
+      earliest: ends.map((e) => e.earliest).sort()[0]!,
+      latest: ends.map((e) => e.latest).sort().at(-1)!,
+      estimated: ends.some((e) => e.estimated),
+    },
+  ]
+}
+
 function seedAccount(s: Seed): Account {
   const grants = GRANTS.filter((g) => g.accountId === s.id).map((g) => ({ ...g.grant }))
   return {
@@ -1007,6 +1035,7 @@ function seedAccount(s: Seed): Account {
     last_error: s.signin ? "Refresh token was revoked" : s.verify ? "VALIDATION_REQUIRED" : null,
     last_checked_at: at(s.checkedH ?? -0.1),
     credential_expires_at: s.signin ? at(-30) : at(24 * 20),
+    login_ends: demoLoginEnds(s),
     buckets: s.buckets ?? [],
     lock: s.hardLockH
       ? { kind: "hard", rejected_at: at(-0.3), until: at(s.hardLockH), reason: "Quota exhausted" }
@@ -1741,6 +1770,7 @@ function summary() {
       out.push({ kind: "account_health" as const, account_id: a.id, provider: a.provider, state: st, reason: h.reason, since: h.since, ...(h.domain ? { domain: h.domain } : {}) })
     return out
   })
+  attention.push(...loginsEnding(accounts))
   for (const d of drained)
     attention.push({ kind: "tenant_drain", domain: d.domain, provider: d.provider, plan_tier: d.plan_tier, accounts: [...d.accounts], reason: "TENANT_DRAIN", since: d.since })
   const rw = runway()
@@ -2830,6 +2860,7 @@ function handle(method: string, path: string, seg: string[], q: URLSearchParams,
       a.last_error = null
       a.status = a.enabled ? "active" : "disabled"
       a.credential_expires_at = at(24 * 20)
+      a.login_ends = demoLoginEnds({ provider: a.provider })
       a.last_checked_at = at(0)
       if (!a.buckets.length) a.buckets = a.provider === "muse" || a.provider === "grok" ? [bucket("seven_day", 0, 168)] : [bucket("five_hour", 0, 5), bucket("seven_day", 0, 168)]
       return { result: { account_id: a.id, provider: a.provider, status: a.status, plan_tier: a.plan_tier, probe_error: null }, account: a }

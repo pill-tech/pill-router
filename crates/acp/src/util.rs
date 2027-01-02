@@ -1,6 +1,7 @@
 //! Small shared helpers: lenient time parsing and private file/dir creation.
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
+use pill_router_core::login_end::usable_end;
 use pill_router_core::times::{
     MAX_SECS_FROM_NOW, nearest_plausible_time, plausible_time, time_from,
 };
@@ -69,6 +70,17 @@ pub fn secs_from(now: DateTime<Utc>, secs: f64) -> Option<DateTime<Utc>> {
         return None;
     }
     time_from(now, Duration::try_seconds(secs as i64)?)
+}
+
+/// When a Claude Code login ends, from the seconds left (a token answer's
+/// `refresh_token_expires_in`). `None` for anything a login cannot last.
+pub(crate) fn login_end_in(v: Option<&Value>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    usable_end(secs_from(now, num(v)?)?, now)
+}
+
+/// [`login_end_in`] from a date (`refreshTokenExpiresAt` in the harness's file).
+pub(crate) fn login_end_at(v: Option<&Value>, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    usable_end(parse_time(v?)?, now)
 }
 
 /// Read a number field that may be a JSON number or numeric string.
@@ -158,6 +170,43 @@ mod tests {
         for secs in [most + 0.5, most + 1.0, -most - 0.5, -most - 1.0, 1.8e12] {
             assert_eq!(secs_from(now, secs), None, "{secs}");
         }
+    }
+
+    #[test]
+    fn a_login_end_that_cannot_be_is_none() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+        let in_30_days = Some(now + Duration::days(30));
+        let secs = 30 * 86_400;
+        for v in [json!(secs), json!(secs.to_string())] {
+            assert_eq!(login_end_in(Some(&v), now), in_30_days, "{v}");
+        }
+        let ms = (now + Duration::days(30)).timestamp_millis();
+        assert_eq!(login_end_at(Some(&json!(ms)), now), in_30_days);
+        let bad = [
+            json!(null),
+            json!(0),
+            json!(-1),
+            json!(-1e30),
+            json!(1e30),
+            json!(u64::MAX),
+            json!("soon"),
+            json!("NaN"),
+            json!(""),
+            json!(true),
+            json!([secs]),
+            json!({ "in": secs }),
+        ];
+        for v in &bad {
+            assert_eq!(login_end_in(Some(v), now), None, "{v}");
+            assert_eq!(login_end_at(Some(v), now), None, "{v}");
+        }
+        assert_eq!(login_end_in(Some(&json!(366 * 86_400 + 1)), now), None);
+        for past_or_far in [now, now - Duration::days(1), now + Duration::days(367)] {
+            let v = json!(past_or_far.timestamp_millis());
+            assert_eq!(login_end_at(Some(&v), now), None, "{v}");
+        }
+        assert_eq!(login_end_in(None, now), None);
+        assert_eq!(login_end_at(None, now), None);
     }
 
     #[test]

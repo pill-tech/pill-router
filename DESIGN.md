@@ -347,6 +347,12 @@ first, plain sentences in ink, Signal kept for the one number that matters.
 - **Runway and provider names:** a runway under a day reads in hours (`< 1h`, `5h`, `22h`), from a
   day on in days (`3.8 days`). A provider whose demand sits on one model group is named with it,
   e.g. "Antigravity (Gemini)", in the headline, the secondary figures and the strip.
+- **Login end (Claude Code):** the drawer has one row, `Login ends` · `9–12 Jan · estimated` (no
+  `estimated` when Anthropic gave the date). From a week before the first of those days it also
+  offers "Sign in again", a plain pill: the account still works. The overview has one alert for all
+  such accounts ("29 Claude logins end soon", with the days), below what is out now (sign-ins,
+  verifications, low credit, broken accounts); a single account is named, and its button opens its
+  sign-in. No count includes them.
 - **Activity log:** newest first, one ledger row per event: a 6px dot, the router's plain-English
   summary and a relative time (the exact time on hover). The dot is muted for information, ink for
   a warning, and Signal only for an error or a sign-in alert. Raw details, codes and payloads are

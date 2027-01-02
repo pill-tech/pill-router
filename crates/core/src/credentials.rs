@@ -8,6 +8,9 @@ use serde_json::{Value, json};
 use crate::error::{CoreError, CoreResult};
 use crate::secret::SecretString;
 
+/// Account meta key: when pill-router last sealed a credential into the vault.
+pub const META_VAULT_WRITTEN: &str = "cred_vault_written_at";
+
 /// OAuth / device sign-in result. Every token field is a [`SecretString`], so
 /// `Debug` and `Serialize` are redacted. Use [`OAuthCredential::to_secret`] to
 /// produce the plaintext JSON that gets sealed in the vault.
@@ -28,6 +31,10 @@ pub struct OAuthCredential {
     /// The signed-in identity's email (non-secret operator metadata), when
     /// the provider shared it at sign-in. Absent in older vault entries.
     pub email: Option<String>,
+    /// When the sign-in itself ends, if the answer or the file this was read
+    /// from says so (Claude Code). Not sealed: what is known of it is in the
+    /// account meta (see [`crate::login_end`]).
+    pub login_ends_at: Option<DateTime<Utc>>,
 }
 
 impl OAuthCredential {
@@ -77,6 +84,7 @@ impl OAuthCredential {
                     .collect()
             }),
             email: s("email").filter(|e| !e.trim().is_empty()),
+            login_ends_at: None,
         })
     }
 
@@ -164,6 +172,7 @@ mod tests {
             plan_tier: Some("max_20x".into()),
             scopes: Some(vec!["user:inference".into(), "user:profile".into()]),
             email: None,
+            login_ends_at: None,
         };
         let dbg = format!("{c:?}");
         assert!(!dbg.contains("at-secret-1") && !dbg.contains("rt-secret-2"));
@@ -207,6 +216,20 @@ mod tests {
         assert_eq!(OAuthCredential::from_secret(&old).unwrap().email, None);
         let blank = SecretString::new(r#"{"access_token":"a","email":"  "}"#.to_string());
         assert_eq!(OAuthCredential::from_secret(&blank).unwrap().email, None);
+    }
+
+    /// The build before this field reads what is sealed.
+    #[test]
+    fn the_end_of_the_login_is_not_sealed() {
+        let c = OAuthCredential {
+            access_token: "a".into(),
+            ..Default::default()
+        };
+        let dated = OAuthCredential {
+            login_ends_at: Some(Utc::now()),
+            ..c.clone()
+        };
+        assert_eq!(dated.to_secret().expose(), c.to_secret().expose());
     }
 
     #[test]

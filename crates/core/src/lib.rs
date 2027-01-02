@@ -15,6 +15,7 @@ pub mod grants;
 pub mod grok;
 pub mod harness_offer;
 pub mod layout;
+pub mod login_end;
 pub mod modality;
 pub mod model_sources;
 pub mod netguard;

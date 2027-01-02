@@ -3,6 +3,7 @@
 mod exit;
 mod health;
 mod lockfile;
+mod login;
 mod migrations;
 mod repo;
 mod study;
