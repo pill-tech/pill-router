@@ -149,13 +149,17 @@ pub fn open_routes(state: AdminState) -> axum::Router {
 
 async fn overview(State(s): State<AdminState>) -> Response {
     let started = std::time::Instant::now();
-    let mut summary = match s.control.quotas_summary().await {
+    let logins = match s.control.login_ends() {
+        Ok(v) => v,
+        Err(e) => return err(e),
+    };
+    let mut summary = match s.control.quotas_summary_with(&logins).await {
         Ok(v) => v,
         Err(e) => return err(e),
     };
     let summary_ms = started.elapsed().as_secs_f64() * 1000.0;
     let t = std::time::Instant::now();
-    let accounts = match s.control.accounts_list().await {
+    let accounts = match s.control.accounts_list_with(&logins).await {
         Ok(v) => v,
         Err(e) => return err(e),
     };
@@ -184,11 +188,15 @@ async fn overview(State(s): State<AdminState>) -> Response {
 }
 
 async fn quotas(State(s): State<AdminState>) -> Response {
-    let summary = match s.control.quotas_summary().await {
+    let logins = match s.control.login_ends() {
         Ok(v) => v,
         Err(e) => return err(e),
     };
-    let accounts = match s.control.accounts_list().await {
+    let summary = match s.control.quotas_summary_with(&logins).await {
+        Ok(v) => v,
+        Err(e) => return err(e),
+    };
+    let accounts = match s.control.accounts_list_with(&logins).await {
         Ok(v) => v,
         Err(e) => return err(e),
     };

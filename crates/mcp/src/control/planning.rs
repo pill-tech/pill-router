@@ -18,7 +18,7 @@ use pill_router_planner::{
 };
 use pill_router_proxy::pool::CreditWarningKind;
 
-use super::{ControlError, ControlPlane, PlanKey, arg, opt_arg};
+use super::{ControlError, ControlPlane, LoginEndsById, PlanKey, arg, opt_arg};
 
 /// Milliseconds since `t` (debug timings).
 pub(crate) fn ms(t: Instant) -> f64 {
@@ -270,6 +270,11 @@ impl ControlPlane {
     }
 
     pub async fn quotas_summary(&self) -> Result<Value, ControlError> {
+        self.quotas_summary_with(&self.login_ends()?).await
+    }
+
+    /// [`Self::quotas_summary`] with the logins the request has read.
+    pub async fn quotas_summary_with(&self, logins: &LoginEndsById) -> Result<Value, ControlError> {
         let started = Instant::now();
         // A view: estimated Workspace Team quota shows here when it is on.
         // The planner pass is shared and reused briefly (`cached_plan`).
@@ -359,7 +364,7 @@ impl ControlPlane {
             if !a.enabled {
                 continue;
             }
-            let v = self.account_view(&a.id)?;
+            let v = self.account_view_with(&a.id, Some(logins))?;
             if v["needs_signin"].as_bool() == Some(true) {
                 attention.push(
                     json!({"kind": "needs_signin", "account_id": a.id, "provider": a.provider}),

@@ -26,6 +26,7 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use pill_router_acp::{CatalogSync, HarnessManager, HomeWork, PollerLoop, SigninManager};
 use pill_router_core::config::validate_resource_id;
+use pill_router_core::login_end::LoginEnds;
 use pill_router_core::routing::ModelPoolRouter;
 use pill_router_core::usage::UsageLedger;
 use pill_router_core::{
@@ -121,6 +122,9 @@ fn acp_err(e: pill_router_acp::AcpError) -> ControlError {
         ControlError::Upstream(msg)
     }
 }
+
+/// When the login of each account that has an end ends, by account id.
+pub type LoginEndsById = HashMap<String, LoginEnds>;
 
 impl ControlPlane {
     /// Dispatch an MCP tool by name.

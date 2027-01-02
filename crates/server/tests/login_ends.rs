@@ -2,6 +2,8 @@
 //! and only they.
 
 mod common;
+#[path = "../../test_log.rs"]
+mod test_log;
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
@@ -91,6 +93,27 @@ async fn an_account_shows_when_its_login_ends() {
     q.needs_signin = true;
     h.services.pool.quotas().upsert(q);
     assert_eq!(login_ends(&h, "cc-1").await, Value::Null);
+}
+
+/// However many accounts there are.
+#[tokio::test]
+async fn a_request_reads_the_logins_once() {
+    let h = harness().await;
+    for more in ["few", "many"] {
+        let count = if more == "few" { 1 } else { 12 };
+        for n in 0..count {
+            add(&h, &format!("{more}-{n}"), 5, true);
+        }
+        for uri in ["/api/overview", "/api/accounts", "/api/quotas"] {
+            let log = test_log::TestLog::listen();
+            let r = send(&h.app, get(uri, &[])).await;
+            assert_eq!(r.status, 200, "{uri}: {}", r.text);
+            let ends = r.text.matches("\"login_ends\":{").count();
+            assert!(ends > count, "{uri} {more}: shows {ends}");
+            let reads = log.lines("reading Claude Code logins");
+            assert_eq!(reads.len(), 1, "{uri} {more}: {reads:?}");
+        }
+    }
 }
 
 #[tokio::test]

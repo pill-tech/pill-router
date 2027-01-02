@@ -26,7 +26,7 @@ use pill_router_core::usage::{ERROR_ROLLUP_MAX_HOURS, UsageTotals};
 use pill_router_core::{ApiDialect, CoreError, Modality, SecretString, SubscriptionProvider};
 use pill_router_proxy::pool::is_not_public;
 
-use super::{ControlError, ControlPlane, arg, opt_arg};
+use super::{ControlError, ControlPlane, LoginEndsById, arg, opt_arg};
 
 /// How an API provider save treats a saved ID.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -141,7 +141,23 @@ pub(super) fn label_conflict(
 }
 
 impl ControlPlane {
+    /// When the logins end, by account id: read once for a request that shows
+    /// many accounts.
+    pub fn login_ends(&self) -> Result<LoginEndsById, ControlError> {
+        Ok(self.db.all_login_ends()?)
+    }
+
     pub(crate) fn account_view(&self, id: &str) -> Result<Value, ControlError> {
+        self.account_view_with(id, None)
+    }
+
+    /// [`Self::account_view`], with the end of its login from `logins` if the
+    /// caller has read them all.
+    pub(super) fn account_view_with(
+        &self,
+        id: &str,
+        logins: Option<&LoginEndsById>,
+    ) -> Result<Value, ControlError> {
         let cfg = self.config.current();
         let acct = cfg
             .account(id)
@@ -208,10 +224,12 @@ impl ControlPlane {
             None => (status, rec.as_ref().and_then(|r| r.last_error.clone())),
         };
         // When a Claude Code account has to be signed in again.
-        let login_ends = if acct.provider == SubscriptionProvider::ClaudeCode && !needs_signin {
-            self.db.login_ends(id)?
-        } else {
+        let login_ends = if acct.provider != SubscriptionProvider::ClaudeCode || needs_signin {
             None
+        } else if let Some(logins) = logins {
+            logins.get(id).copied()
+        } else {
+            self.db.login_ends(id)?
         };
         Ok(json!({
             "id": acct.id,
@@ -284,11 +302,16 @@ impl ControlPlane {
     }
 
     pub async fn accounts_list(&self) -> Result<Value, ControlError> {
+        self.accounts_list_with(&self.login_ends()?).await
+    }
+
+    /// [`Self::accounts_list`] with the logins the request has read.
+    pub async fn accounts_list_with(&self, logins: &LoginEndsById) -> Result<Value, ControlError> {
         let cfg = self.config.current();
         let accounts = cfg
             .accounts
             .iter()
-            .map(|a| self.account_view(&a.id))
+            .map(|a| self.account_view_with(&a.id, Some(logins)))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(json!({ "accounts": accounts }))
     }

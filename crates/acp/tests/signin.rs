@@ -460,7 +460,7 @@ fn login(e: &Env, id: &str) -> [Option<chrono::DateTime<chrono::Utc>>; 2] {
 
 #[tokio::test]
 async fn a_claude_code_sign_in_stores_when_its_login_ends() {
-    use pill_router_core::login_end::META_WARNED;
+    use pill_router_core::login_end::{META_REPORTED, META_REPORTED_SINCE, META_WARNED};
     const DAYS_29: i64 = 29 * 86_400;
     let (e, _base, _seen, settings) = setup().await;
     let m = manager(&e, settings);
@@ -488,7 +488,7 @@ async fn a_claude_code_sign_in_stores_when_its_login_ends() {
     ] {
         e.db.set_account_meta(&id, META_WARNED, "2026-12-01T00:00:00Z")
             .unwrap();
-        e.db.note_login_end(&id, ends).unwrap();
+        e.db.note_login_end(&id, ends, last).unwrap();
         let s = m.start(provider, "new", Some(&id)).await.unwrap();
         let code = match bad {
             "" => "plain".to_string(),
@@ -499,8 +499,47 @@ async fn a_claude_code_sign_in_stores_when_its_login_ends() {
         let [began, ends] = login(&e, &id);
         assert!(began.unwrap() > last, "{bad}");
         assert_eq!(ends, None, "{bad}");
-        assert_eq!(e.db.account_meta(&id, META_WARNED).unwrap(), None, "{bad}");
+        for key in [META_WARNED, META_REPORTED, META_REPORTED_SINCE] {
+            assert_eq!(e.db.account_meta(&id, key).unwrap(), None, "{bad} {key}");
+        }
         last = began.unwrap();
+    }
+}
+
+/// The credential is stored by then and its code spent: when the login ends
+/// is all that is missing, for a new account and for one signed in again.
+#[tokio::test]
+async fn a_sign_in_completes_though_its_date_cannot_be_stored() {
+    use pill_router_acp::credentials::load_vault_credential;
+    let (e, _base, _seen, settings) = setup().await;
+    e.db.with(|c| {
+        c.execute_batch(
+            "CREATE TRIGGER no_dates BEFORE INSERT ON account_meta
+             WHEN NEW.meta_key LIKE 'login%' BEGIN SELECT RAISE(ABORT, 'no dates'); END",
+        )
+    })
+    .unwrap();
+    let m = manager(&e, settings);
+    let provider = SubscriptionProvider::ClaudeCode;
+    let mut id = None;
+    for code in ["ends=2505600", "ends=2505601"] {
+        let s = m.start(provider, "new", id.as_deref()).await.unwrap();
+        let r = m.complete_signin(&s.flow_id, code).await.unwrap();
+        assert_eq!(r.status, "active", "{code}");
+        assert_eq!(login(&e, &r.account_id), [None, None], "{code}");
+        let cred = load_vault_credential(&e.db, &e.vault, provider, &r.account_id);
+        assert!(cred.unwrap().is_some(), "{code}");
+        assert!(
+            e.config.current().account(&r.account_id).is_some(),
+            "{code}"
+        );
+        assert!(
+            !e.pool
+                .quotas()
+                .get(&r.account_id)
+                .is_some_and(|q| q.needs_signin)
+        );
+        id = Some(r.account_id);
     }
 }
 

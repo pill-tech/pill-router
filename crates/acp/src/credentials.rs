@@ -192,10 +192,28 @@ pub fn store_vault_credential(
     Ok(())
 }
 
+/// The credential just stored came from a sign-in `at`. For a Claude Code
+/// account, remember that, and when the login `ends` if the answer said so.
+/// The credential is good either way, so a failure is only logged. Call it
+/// inside [`credential_writes`].
+pub(crate) fn record_login(
+    db: &Database,
+    provider: SubscriptionProvider,
+    account_id: &str,
+    at: DateTime<Utc>,
+    ends: Option<DateTime<Utc>>,
+) {
+    if provider != SubscriptionProvider::ClaudeCode {
+        return;
+    }
+    if let Err(e) = db.record_login(account_id, at, ends) {
+        tracing::warn!(account = account_id, error = %e, "could not store when the login began");
+    }
+}
+
 /// `cred`, just stored, came from a renewal, the router's or the harness's:
-/// keep what it says about the end of the login, if that is earlier than what
-/// is known. The credential is good either way, so a failure is only logged.
-/// Call it inside [`credential_writes`].
+/// take in what it reports about the end of the login. A failure is only
+/// logged, as in [`record_login`]. Call it inside [`credential_writes`].
 fn note_login_end(
     db: &Database,
     provider: SubscriptionProvider,
@@ -205,7 +223,7 @@ fn note_login_end(
     let (SubscriptionProvider::ClaudeCode, Some(ends)) = (provider, cred.login_ends_at) else {
         return;
     };
-    if let Err(e) = db.note_login_end(account_id, ends) {
+    if let Err(e) = db.note_login_end(account_id, ends, Utc::now()) {
         tracing::warn!(account = account_id, error = %e, "could not store when the login ends");
     }
 }
@@ -302,9 +320,11 @@ pub(crate) fn reconcile_in_turn(
     let h = read_home_credential(provider, home);
     match (v, h) {
         (None, None) => Ok(None),
-        (None, Some((h, _))) => {
+        (None, Some((h, mtime))) => {
             // Signed in from inside the harness: adopt it.
             store_vault_credential(db, vault, account_id, &h)?;
+            let at = DateTime::from(mtime).min(Utc::now());
+            record_login(db, provider, account_id, at, None);
             note_login_end(db, provider, account_id, &h);
             Ok(Some(h))
         }

@@ -670,33 +670,59 @@ fn login(e: &Env) -> [Option<chrono::DateTime<chrono::Utc>>; 2] {
     })
 }
 
+/// The end last reported for the login, and since when.
+fn reported(e: &Env) -> [Option<chrono::DateTime<chrono::Utc>>; 2] {
+    use pill_router_core::login_end::{META_REPORTED, META_REPORTED_SINCE};
+    [META_REPORTED, META_REPORTED_SINCE].map(|key| {
+        let at = e.db.account_meta(ID, key).unwrap();
+        at.map(|t| t.parse().unwrap())
+    })
+}
+
+/// Let the login's first report be `hours` older than it is.
+fn age_report(e: &Env, hours: i64) {
+    use pill_router_core::login_end::META_REPORTED_SINCE;
+    let since = reported(e)[1].unwrap() - chrono::Duration::hours(hours);
+    e.db.set_account_meta(ID, META_REPORTED_SINCE, &since.to_rfc3339())
+        .unwrap();
+}
+
+/// Two renewals with the same answer, the second `hours` after the first.
 #[tokio::test]
-async fn a_renewal_never_makes_a_login_last_longer() {
+async fn a_renewals_end_counts_when_the_next_one_agrees() {
     const DAY: i64 = 86_400;
     let now = chrono::Utc::now();
     let day = |n: i64| now + chrono::Duration::days(n);
-    // The stored end, what the renewal says, and the end stored after it
-    // (both in days from now).
-    for (stored, says, want) in [
-        (Some(20), Some(json!(30 * DAY)), Some(20)),
-        (Some(20), Some(json!(10 * DAY)), Some(10)),
-        (Some(20), None, Some(20)),
-        (None, Some(json!(10 * DAY)), Some(10)),
-        (None, None, None),
-        (Some(20), Some(json!(0)), Some(20)),
-        (Some(20), Some(json!(-DAY)), Some(20)),
-        (Some(20), Some(json!("soon")), Some(20)),
-        (None, Some(json!(1e30)), None),
+    // The stored end, what both renewals say, and the end stored after them
+    // (in days from now).
+    for (stored, says, hours, want) in [
+        (Some(20), Some(json!(10 * DAY)), 2, Some(10)),
+        (Some(20), Some(json!(10 * DAY)), 0, Some(20)),
+        (None, Some(json!(10 * DAY)), 2, Some(10)),
+        (Some(20), None, 0, Some(20)),
+        (None, None, 0, None),
+        (Some(20), Some(json!(0)), 0, Some(20)),
+        (Some(20), Some(json!(-DAY)), 0, Some(20)),
+        (Some(20), Some(json!("soon")), 0, Some(20)),
+        (None, Some(json!(1e30)), 0, None),
     ] {
-        let case = format!("{stored:?} {says:?}");
+        let case = format!("{stored:?} {says:?} {hours}");
+        let usable = says == Some(json!(10 * DAY));
         let ep = Endpoint::start(Reply::Rotate).await;
         ep.answer();
         *ep.login_ends_in.lock() = says;
         let e = env_for(&ep, CLAUDE, 30);
         e.db.record_login(ID, day(-5), stored.map(day)).unwrap();
-        let c = refresher(&e, &ep).fresh(ID).await.unwrap();
+        let r = refresher(&e, &ep);
+        let c = r.fresh(ID).await.unwrap();
         assert_eq!(tokens(&c), pair("new-at-1", "new-rt-1"), "{case}");
-        assert_eq!(in_vault(&e, CLAUDE), pair("new-at-1", "new-rt-1"), "{case}");
+        assert_eq!(login(&e), [Some(day(-5)), stored.map(day)], "{case}");
+        assert_eq!(reported(&e).map(|t| t.is_some()), [usable; 2], "{case}");
+        if usable {
+            age_report(&e, hours);
+        }
+        r.refresh_after_unauthorized(ID, "new-at-1").await.unwrap();
+        assert_eq!(in_vault(&e, CLAUDE), pair("new-at-2", "new-rt-2"), "{case}");
         let [began, ends] = login(&e);
         assert_eq!(began, Some(day(-5)), "{case}");
         // A date from the answer is counted from when it came.
@@ -726,39 +752,51 @@ async fn a_refused_renewal_or_another_provider_leaves_the_login_end() {
     assert_eq!(login(&e), [None, None]);
 }
 
-/// A newer credential in the harness's file may name the end of the login;
-/// the router itself never writes that there.
+/// A newer credential in the harness's file may name the end of the login,
+/// which is a report like a renewal's; the router itself never writes that
+/// there.
 #[tokio::test]
-async fn an_adopted_credential_brings_its_login_end() {
+async fn an_adopted_credential_reports_its_login_end() {
     let now = chrono::Utc::now();
     let day = |n: i64| now + chrono::Duration::days(n);
-    for (stored, file, want) in [
-        (Some(20), json!(day(10).timestamp_millis()), Some(10)),
-        (Some(20), json!(day(30).timestamp_millis()), Some(20)),
-        (None, json!(day(10).timestamp_millis()), Some(10)),
-        (Some(20), json!(null), Some(20)),
-        (Some(20), json!(0), Some(20)),
-        (Some(20), json!("soon"), Some(20)),
-        (None, json!(day(-1).timestamp_millis()), None),
-        (None, json!(1e30), None),
+    let at = |n: i64| json!(day(n).timestamp_millis());
+    for (stored, file, hours, want) in [
+        (Some(20), at(10), 2, Some(10)),
+        (Some(20), at(10), 0, Some(20)),
+        (None, at(10), 2, Some(10)),
+        (Some(20), json!(null), 0, Some(20)),
+        (Some(20), json!(0), 0, Some(20)),
+        (Some(20), json!("soon"), 0, Some(20)),
+        (None, at(-1), 0, None),
+        (None, json!(1e30), 0, None),
     ] {
-        let case = format!("{stored:?} {file}");
+        let case = format!("{stored:?} {file} {hours}");
+        let usable = file == at(10);
         let ep = Endpoint::start(Reply::Unavailable).await;
         let e = env_for(&ep, CLAUDE, 3600);
         e.db.record_login(ID, day(-5), stored.map(day)).unwrap();
         let home = e.home(CLAUDE, ID);
-        let mut rotated = credential("harness-at", "harness-rt", 7200);
-        rotated.login_ends_at = Some(day(1));
-        let path = materialize_credential(CLAUDE, &home, &rotated).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("refreshTokenExpiresAt"), "{text}");
-        let mut v: Value = serde_json::from_str(&text).unwrap();
-        v["claudeAiOauth"]["refreshTokenExpiresAt"] = file;
-        std::fs::write(&path, v.to_string()).unwrap();
+        for (n, lasts) in [("1", 7200), ("2", 7300)] {
+            let (access, refresh) = (format!("harness-at-{n}"), format!("harness-rt-{n}"));
+            let mut rotated = credential(&access, &refresh, lasts);
+            rotated.login_ends_at = Some(day(1));
+            let path = materialize_credential(CLAUDE, &home, &rotated).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("refreshTokenExpiresAt"), "{text}");
+            let mut v: Value = serde_json::from_str(&text).unwrap();
+            v["claudeAiOauth"]["refreshTokenExpiresAt"] = file.clone();
+            std::fs::write(&path, v.to_string()).unwrap();
 
-        refresher(&e, &ep).fresh(ID).await.unwrap();
-        let harness = pair("harness-at", "harness-rt");
-        assert_eq!(in_vault(&e, CLAUDE), harness, "{case}");
+            refresher(&e, &ep).fresh(ID).await.unwrap();
+            assert_eq!(in_vault(&e, CLAUDE), pair(&access, &refresh), "{case}");
+            if n == "1" {
+                assert_eq!(login(&e), [Some(day(-5)), stored.map(day)], "{case}");
+                assert_eq!(reported(&e).map(|t| t.is_some()), [usable; 2], "{case}");
+                if usable {
+                    age_report(&e, hours);
+                }
+            }
+        }
         let [began, ends] = login(&e);
         assert_eq!(began, Some(day(-5)), "{case}");
         assert_eq!(
@@ -766,6 +804,40 @@ async fn an_adopted_credential_brings_its_login_end() {
             want.map(|n| day(n).timestamp()),
             "{case}"
         );
+    }
+}
+
+/// With nothing in the vault, the harness's file is a sign-in done inside it.
+#[tokio::test]
+async fn a_credential_adopted_into_an_empty_vault_is_a_sign_in() {
+    let now = chrono::Utc::now();
+    let day = |n: i64| now + chrono::Duration::days(n);
+    // The file's time, in days from now: never one that is ahead.
+    for written in [-3, 2] {
+        let ep = Endpoint::start(Reply::Unavailable).await;
+        let e = env_for(&ep, CLAUDE, 3600);
+        e.db.record_login(ID, day(-40), Some(day(-10))).unwrap();
+        e.db.with(|c| c.execute("UPDATE accounts SET credential_ct=NULL", []))
+            .unwrap();
+        let home = e.home(CLAUDE, ID);
+        let signed_in = credential("harness-at", "harness-rt", 7200);
+        let path = materialize_credential(CLAUDE, &home, &signed_in).unwrap();
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        v["claudeAiOauth"]["refreshTokenExpiresAt"] = json!(day(27).timestamp_millis());
+        std::fs::write(&path, v.to_string()).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(day(written).into()).unwrap();
+
+        refresher(&e, &ep).fresh(ID).await.unwrap();
+        assert_eq!(in_vault(&e, CLAUDE), pair("harness-at", "harness-rt"));
+        let [began, ends] = login(&e);
+        let off = (began.unwrap() - day(written.min(0))).num_seconds();
+        assert!((0..120).contains(&off), "{written}: {off}");
+        assert_eq!(ends, None, "{written}: the file's date is only a report");
+        let said = reported(&e)[0].unwrap();
+        assert_eq!(said.timestamp(), day(27).timestamp(), "{written}");
+        let ends = e.db.login_ends(ID).unwrap().unwrap();
+        assert!(ends.estimated, "{written}");
     }
 }
 

@@ -6,6 +6,10 @@
 //! [`Database::record_login`](crate::storage::Database::record_login)) and
 //! read as a range, the way Anthropic shows it.
 //!
+//! Not every sign-in is seen as it happens: another build, or the harness
+//! itself, may do it. The activity log ([`StoredLogin::take_in_log`]) or the
+//! renewals after it ([`StoredLogin::report`]) then tell of it.
+//!
 //! Accounts signed in on one day end together, so they are warned about
 //! together: [`batches`].
 
@@ -20,6 +24,11 @@ pub const META_SIGNED_IN: &str = "login_signed_in_at";
 pub const META_ENDS: &str = "login_ends_at";
 /// Account meta key: when the end of that login was warned about.
 pub const META_WARNED: &str = "login_end_warned_at";
+/// Account meta key: the end a renewal last reported, which counts only once
+/// another one confirms it.
+pub const META_REPORTED: &str = "login_reported_end_at";
+/// Account meta key: when [`META_REPORTED`] was first reported.
+pub const META_REPORTED_SINCE: &str = "login_reported_since";
 
 /// A login may end this many days before the date the provider gives.
 const RANGE_DAYS: i64 = 3;
@@ -31,6 +40,16 @@ const SOON_DAYS: i64 = 7;
 /// Logins whose soonest end is at most this many days after the first one's
 /// are one batch.
 const BATCH_DAYS: i64 = 4;
+/// Two renewals report the same end when they are at most this far apart.
+const SAME_END: Duration = Duration::minutes(10);
+/// A second report confirms the first when it comes this long after it: an end
+/// that is always the same time ahead has moved by then.
+const CONFIRMS_AFTER: Duration = Duration::hours(1);
+/// A confirmed end this much later than the known one is another login's.
+const ANOTHER_LOGIN: Duration = Duration::days(1);
+/// How far apart two notes of one moment may be: a sign-in and its line in the
+/// log, which follows the first probe, or the clocks of two processes.
+const SLACK: Duration = Duration::hours(1);
 
 /// `at`, unless a login cannot end then: in the past, or more than 366 days
 /// from `now`.
@@ -65,6 +84,14 @@ impl LoginEnds {
     }
 }
 
+/// The end of a login that renewals reported, not confirmed by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReportedEnd {
+    pub ends: DateTime<Utc>,
+    /// When it was first reported.
+    pub since: DateTime<Utc>,
+}
+
 /// What is stored about the login of a Claude Code account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredLogin {
@@ -72,32 +99,67 @@ pub struct StoredLogin {
     /// Stored as needing a sign-in, or without a credential.
     pub needs_signin: bool,
     pub created_at: DateTime<Utc>,
-    /// The newest "is signed in and ready" in the activity log.
-    pub ready_at: Option<DateTime<Utc>>,
     /// [`META_SIGNED_IN`], [`META_ENDS`] and [`META_WARNED`].
     pub signed_in_at: Option<DateTime<Utc>>,
     pub ends_at: Option<DateTime<Utc>>,
     pub warned_at: Option<DateTime<Utc>>,
+    /// [`META_REPORTED`] and [`META_REPORTED_SINCE`].
+    pub reported: Option<ReportedEnd>,
     /// When a credential was last stored: a sign-in or a good renewal.
     pub stored_at: Option<DateTime<Utc>>,
 }
 
 impl StoredLogin {
-    /// When the login began, as far as is known. A line in the log from before
-    /// the account was added is about a removed one that had its id.
-    fn began(&self) -> DateTime<Utc> {
-        self.signed_in_at
-            .or(self.ready_at.filter(|t| *t >= self.created_at))
-            .unwrap_or(self.created_at)
+    /// The newest "is signed in and ready" in the activity log is from
+    /// `ready_at`. Where that is a sign-in this build did not store, it began
+    /// the login, and what is stored is about the one before it. Returns
+    /// whether it is.
+    ///
+    /// A line from before the account was added is about a removed one that
+    /// had its id.
+    pub fn take_in_log(&mut self, ready_at: DateTime<Utc>) -> bool {
+        let unseen =
+            ready_at >= self.created_at && self.signed_in_at.is_none_or(|t| ready_at - t > SLACK);
+        if unseen {
+            self.signed_in_at = Some(ready_at);
+            self.ends_at = None;
+            self.warned_at = None;
+            self.reported = None;
+        }
+        unseen
     }
 
-    /// When the login ends. `None` when it has ended already (the account
-    /// needs a sign-in), and when a renewal after `latest` proved it wrong.
-    pub fn ends(&self) -> Option<LoginEnds> {
-        if self.needs_signin {
-            return None;
+    /// A renewal said, `now`, that the login ends at `ends`. That may be the
+    /// real end or always the same time ahead, so it counts only when an
+    /// earlier renewal said the same.
+    pub fn report(&mut self, ends: DateTime<Utc>, now: DateTime<Utc>) {
+        let same = |r: &ReportedEnd| (ends - r.ends).abs() <= SAME_END && r.since <= now;
+        let Some(first) = self.reported.filter(same) else {
+            self.reported = Some(ReportedEnd { ends, since: now });
+            return;
+        };
+        if now - first.since < CONFIRMS_AFTER {
+            return;
         }
-        let ends = match self.ends_at {
+        if ends - self.known_ends().latest > ANOTHER_LOGIN {
+            // A sign-in was missed. It was not before this, and not ahead.
+            let soonest = ends - Duration::days(ESTIMATE_DAYS.1);
+            self.signed_in_at = Some(soonest.min(now).max(self.began()));
+            self.ends_at = Some(ends);
+            self.warned_at = None;
+        } else if self.ends_at.is_none_or(|known| ends < known) {
+            self.ends_at = Some(ends);
+        }
+    }
+
+    /// When the login began, as far as is known.
+    fn began(&self) -> DateTime<Utc> {
+        self.signed_in_at.unwrap_or(self.created_at)
+    }
+
+    /// The stored end, else the estimate.
+    fn known_ends(&self) -> LoginEnds {
+        match self.ends_at {
             Some(latest) => LoginEnds {
                 earliest: latest - Duration::days(RANGE_DAYS),
                 latest,
@@ -108,14 +170,22 @@ impl StoredLogin {
                 latest: self.began() + Duration::days(ESTIMATE_DAYS.1),
                 estimated: true,
             },
-        };
+        }
+    }
+
+    /// When the login ends. `None` when it has ended already (the account
+    /// needs a sign-in), and when a renewal after `latest` proved it wrong.
+    pub fn ends(&self) -> Option<LoginEnds> {
+        let ends = self.known_ends();
         let disproved = self.stored_at.is_some_and(|t| t > ends.latest);
-        (!disproved).then_some(ends)
+        (!self.needs_signin && !disproved).then_some(ends)
     }
 
     /// Whether the end of this login, not of one before it, was warned about.
-    pub fn warned(&self) -> bool {
-        self.warned_at.is_some_and(|t| t >= self.began())
+    /// A mark well ahead of `now` is from a clock that was wrong.
+    pub fn warned(&self, now: DateTime<Utc>) -> bool {
+        self.warned_at
+            .is_some_and(|t| t >= self.began() && t - now <= SLACK)
     }
 }
 
@@ -152,10 +222,10 @@ mod tests {
             account_id: "cc".into(),
             needs_signin: false,
             created_at: day(0),
-            ready_at: None,
             signed_in_at: None,
             ends_at: None,
             warned_at: None,
+            reported: None,
             stored_at: Some(day(20)),
         }
     }
@@ -172,21 +242,61 @@ mod tests {
     fn the_best_known_date_wins() {
         let mut l = login();
         assert_eq!(l.ends(), range(27, 30, true), "the day it was added");
-        l.ready_at = Some(day(5));
-        assert_eq!(l.ends(), range(32, 35, true), "the log");
-        l.signed_in_at = Some(day(6));
-        assert_eq!(l.ends(), range(33, 36, true), "the stored sign-in");
+        assert!(l.take_in_log(day(5)));
+        assert_eq!(l.ends(), range(32, 35, true), "the sign-in");
         l.ends_at = Some(day(34));
         assert_eq!(l.ends(), range(31, 34, false), "the provider's date");
     }
 
     #[test]
     fn a_log_line_of_a_removed_account_with_the_same_id_is_not_used() {
-        let l = StoredLogin {
-            ready_at: Some(day(-9)),
+        let mut l = login();
+        assert!(!l.take_in_log(day(-9)));
+        assert_eq!(l, login());
+    }
+
+    /// A sign-in by a build that only writes the log, with and without what
+    /// this one stored about the login before it.
+    #[test]
+    fn a_sign_in_only_the_log_knows_replaces_what_is_stored() {
+        let reported = Some(ReportedEnd {
+            ends: day(30),
+            since: day(19),
+        });
+        for signed_in_at in [None, Some(day(1))] {
+            for ends_at in [None, Some(day(28))] {
+                let case = format!("{signed_in_at:?} {ends_at:?}");
+                let mut l = StoredLogin {
+                    signed_in_at,
+                    ends_at,
+                    warned_at: Some(day(21)),
+                    reported,
+                    ..login()
+                };
+                assert!(l.warned(day(22)), "{case}");
+                assert!(l.take_in_log(day(22)), "{case}");
+                assert_eq!(l.ends(), range(49, 52, true), "{case}");
+                assert!(!l.warned(day(22)), "{case}");
+                assert_eq!(l.reported, None, "{case}");
+                assert!(!l.take_in_log(day(22)), "{case}: once");
+            }
+        }
+    }
+
+    /// The router's own sign-in writes its line once the first probe is done.
+    #[test]
+    fn the_line_of_a_stored_sign_in_changes_nothing() {
+        let stored = StoredLogin {
+            signed_in_at: Some(day(2)),
+            ends_at: Some(day(31)),
+            warned_at: Some(day(24)),
             ..login()
         };
-        assert_eq!(l.ends(), range(27, 30, true));
+        for (after, unseen) in [(0, false), (5, false), (60, false), (61, true)] {
+            let mut l = stored.clone();
+            assert_eq!(l.take_in_log(day(2) + Duration::minutes(after)), unseen);
+            assert_eq!(l == stored, !unseen, "{after}");
+        }
     }
 
     #[test]
@@ -209,18 +319,139 @@ mod tests {
 
     #[test]
     fn a_warning_counts_for_the_login_it_was_about() {
+        let now = day(21);
         let mut l = login();
-        assert!(!l.warned());
-        l.warned_at = Some(day(21));
-        assert!(l.warned());
+        assert!(!l.warned(now));
+        l.warned_at = Some(now);
+        assert!(l.warned(now));
         // Another date for the same login changes nothing.
         l.ends_at = Some(day(28));
-        assert!(l.warned());
-        // Signed in again, here or by a build that only wrote the log.
-        l.ready_at = Some(day(22));
-        assert!(!l.warned());
+        assert!(l.warned(now));
+        assert_eq!(l.ends(), range(25, 28, false));
+        // Signed in again, by a build that only wrote the log, or here.
+        let mut logged = l.clone();
+        assert!(logged.take_in_log(day(22)));
+        assert!(!logged.warned(day(22)));
+        assert_eq!(logged.ends(), range(49, 52, true));
         l.signed_in_at = Some(day(23));
-        assert!(!l.warned());
+        assert!(!l.warned(day(23)));
+    }
+
+    #[test]
+    fn a_mark_from_a_clock_far_ahead_is_no_warning() {
+        let mut l = login();
+        for (minutes, warned) in [(0, true), (1, true), (60, true), (61, false)] {
+            l.warned_at = Some(day(21) + Duration::minutes(minutes));
+            assert_eq!(l.warned(day(21)), warned, "{minutes}");
+        }
+    }
+
+    /// Reports `(minutes from day 0, end)` to a login that began on day 0.
+    fn after_reports(l: &StoredLogin, reports: &[(i64, DateTime<Utc>)]) -> StoredLogin {
+        let mut l = l.clone();
+        for (at, ends) in reports {
+            l.report(*ends, day(0) + Duration::minutes(*at));
+        }
+        l
+    }
+
+    #[test]
+    fn a_reported_end_counts_once_it_is_confirmed() {
+        let end = day(29);
+        let near = |minutes| end + Duration::minutes(minutes);
+        let confirmed = |reports: &[_]| after_reports(&login(), reports).ends_at;
+        assert_eq!(confirmed(&[(0, end)]), None);
+        assert_eq!(confirmed(&[(0, end), (59, end)]), None, "too soon");
+        assert_eq!(confirmed(&[(0, end), (60, end)]), Some(end));
+        // Counted from the first report, not from the last.
+        assert_eq!(confirmed(&[(0, end), (59, end), (61, end)]), Some(end));
+        for (minutes, ok) in [(10, true), (-10, true), (11, false), (-11, false)] {
+            let second = near(minutes);
+            let got = confirmed(&[(0, end), (60, second)]);
+            assert_eq!(got, ok.then_some(second), "{minutes}");
+        }
+        // Another end starts over, and may be confirmed in its turn.
+        let other = day(25);
+        assert_eq!(confirmed(&[(0, end), (60, other), (90, end)]), None);
+        assert_eq!(
+            confirmed(&[(0, end), (60, other), (120, other)]),
+            Some(other)
+        );
+        // First reported by a clock that was ahead.
+        assert_eq!(confirmed(&[(900, end), (0, end), (60, end)]), Some(end));
+        // Nothing else changes, and the estimate stands until then.
+        let l = after_reports(&login(), &[(0, end)]);
+        assert_eq!(l.ends(), range(27, 30, true));
+        let l = after_reports(&login(), &[(0, end), (60, end)]);
+        assert_eq!(l.ends(), range(26, 29, false));
+        assert_eq!(l.signed_in_at, None);
+    }
+
+    /// Always 30 days ahead says nothing of this login.
+    #[test]
+    fn an_end_that_moves_with_the_clock_is_never_confirmed() {
+        for steps in [&[480][..], &[5], &[5, 480], &[59, 1], &[61], &[3, 3, 60]] {
+            let (mut at, mut reports) = (0, Vec::new());
+            for step in steps.iter().cycle().take(200) {
+                reports.push((at, day(30) + Duration::minutes(at)));
+                at += step;
+            }
+            for ends_at in [None, Some(day(29))] {
+                let before = StoredLogin { ends_at, ..login() };
+                let after = after_reports(&before, &reports);
+                assert_eq!(after.ends(), before.ends(), "{steps:?}");
+                assert_eq!(after.signed_in_at, None, "{steps:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_confirmed_end_is_this_logins_or_tells_of_a_missed_sign_in() {
+        let twice = |l: &StoredLogin, end| after_reports(l, &[(14_400, end), (14_460, end)]);
+        // Of this login: the earlier end is kept.
+        for (stored, says, want) in [
+            (None, 20, 20),
+            (None, 31, 31),
+            (Some(28), 20, 20),
+            (Some(28), 29, 28),
+        ] {
+            let l = StoredLogin {
+                ends_at: stored.map(day),
+                warned_at: Some(day(9)),
+                ..login()
+            };
+            let l = twice(&l, day(says));
+            assert_eq!(l.ends_at, Some(day(want)), "{stored:?} {says}");
+            assert_eq!(l.signed_in_at, None, "{stored:?} {says}");
+            assert!(l.warned(day(10)), "{stored:?} {says}");
+        }
+        // Of one that began later: on day 9, or after what is known, or, for
+        // an end further ahead than 30 days, by now.
+        let now = day(10) + Duration::hours(1);
+        for (signed_in, stored, says, began) in [
+            (None, None, 39, day(9)),
+            (Some(1), None, 39, day(9)),
+            (Some(1), Some(28), 39, day(9)),
+            (Some(5), Some(28), 34, day(5)),
+            (None, None, 90, now),
+        ] {
+            let case = format!("{signed_in:?} {stored:?} {says}");
+            let l = StoredLogin {
+                signed_in_at: signed_in.map(day),
+                ends_at: stored.map(day),
+                warned_at: Some(day(8)),
+                ..login()
+            };
+            let l = twice(&l, day(says));
+            assert_eq!(l.ends(), range(says - 3, says, false), "{case}");
+            assert_eq!(l.signed_in_at, Some(began), "{case}");
+            assert!(!l.warned(now), "{case}");
+            // And only once.
+            let mut again = l.clone();
+            again.warned_at = Some(now);
+            again.report(day(says), day(11));
+            assert!(again.warned(day(11)), "{case}");
+        }
     }
 
     #[test]

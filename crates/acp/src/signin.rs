@@ -1806,10 +1806,13 @@ impl SigninManager {
         same_identity: bool,
     ) -> AcpResult<()> {
         crate::credentials::store_vault_credential(&self.db, &self.vault, account_id, cred)?;
-        if provider == SubscriptionProvider::ClaudeCode {
-            self.db
-                .record_login(account_id, Utc::now(), cred.login_ends_at)?;
-        }
+        crate::credentials::record_login(
+            &self.db,
+            provider,
+            account_id,
+            self.pool.now(),
+            cred.login_ends_at,
+        );
         self.record_identity(
             account_id,
             cred.email.as_deref(),
