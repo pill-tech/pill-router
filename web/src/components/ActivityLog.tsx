@@ -37,9 +37,14 @@ function healthStateOf(detail: unknown): string | null {
   return typeof st === "string" ? st : null
 }
 
+/** Whether a sign-in alert is the one about logins that end soon, read from its machine detail. */
+function isLoginsEnd(detail: unknown): boolean {
+  return !!detail && typeof detail === "object" && "login_ends" in detail
+}
+
 /**
- * Signal is kept for what needs a person: errors, sign-in alerts and an account found broken. Everything else
- * stays achromatic; an account back to healthy is plain information.
+ * Signal is kept for what needs a person now: errors, sign-in alerts and an account found broken. Everything else
+ * stays achromatic: logins that end soon still work, and an account back to healthy is plain information.
  */
 export function eventTone(e: Pick<ActivityEvent, "kind" | "severity"> & { detail?: unknown }): EventTone {
   if (e.kind === "account_health") {
@@ -48,7 +53,7 @@ export function eventTone(e: Pick<ActivityEvent, "kind" | "severity"> & { detail
     if (st === "suspect") return "warn"
     if (st === "healthy" || st === "unverified") return "info"
   }
-  if (e.severity === "error" || (e.kind === "signin_alert" && e.severity === "warn")) return "crit"
+  if (e.severity === "error" || (e.kind === "signin_alert" && e.severity === "warn" && !isLoginsEnd(e.detail))) return "crit"
   return e.severity === "warn" ? "warn" : "info"
 }
 

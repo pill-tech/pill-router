@@ -352,13 +352,14 @@ first, plain sentences in ink, Signal kept for the one number that matters.
   offers "Sign in again", a plain pill: the account still works. The overview has one alert for all
   such accounts ("29 Claude logins end soon", with the days), below what is out now (sign-ins,
   verifications, low credit, broken accounts); a single account is named, and its button opens its
-  sign-in. No count includes them.
+  sign-in. Its dot, and that of its line in the activity log, is ink: a warning, not a fault. The days
+  stay on one line and drop under the text when both don't fit. No count includes them.
 - **Activity log:** newest first, one ledger row per event: a 6px dot, the router's plain-English
   summary and a relative time (the exact time on hover). The dot is muted for information, ink for
-  a warning, and Signal only for an error or a sign-in alert. Raw details, codes and payloads are
-  never shown. Overview's "Recent activity" shows 15 with wrap-safe pill filters (All, Switches,
-  Quota locks, Resets, Paid API, Sign-ins, Controls, Health); the account drawer shows that account's last
-  10. "Show more" pages back.
+  a warning, and Signal only for an error or a sign-in alert (but ink for logins that end soon). Raw
+  details, codes and payloads are never shown. Overview's "Recent activity" shows 15 with wrap-safe
+  pill filters (All, Switches, Quota locks, Resets, Paid API, Sign-ins, Controls, Health); the account
+  drawer shows that account's last 10. "Show more" pages back.
 - **What-if:** under the forecast's horizon and filters, a Demand segmented control (Normal · 1.5× ·
   2×) and a collapsible "Take accounts offline" pill strip, scoped to the provider shown. While any
   of them (or a previewed reset) is on, one flat panel (1px rule, `s1` tone, no shadow) leads with a

@@ -40,6 +40,8 @@ export interface Alert {
   to: string
   action: string
   primary?: boolean
+  /** The accounts still work: a warning in ink, as in the activity log, never Signal. */
+  warn?: boolean
 }
 
 /** `tenant-a.example · AI Ultra · 2 accounts`: a drained Workspace domain as one line. */
@@ -73,7 +75,7 @@ export function overviewAlerts(ov: OverviewResponse, snapshot: PoolCapacitySnaps
   const ending = flags.find((a) => a.kind === "logins_ending")
   if (ending && ending.accounts.length > 0) {
     const [id, ...rest] = ending.accounts
-    const alert = { key: "logins", rank: 3.7, detail: loginEndsText(ending) }
+    const alert = { key: "logins", rank: 3.7, detail: loginEndsText(ending), warn: true }
     if (rest.length === 0) out.push({ ...alert, text: `${name(id!)} login ends soon`, to: `/accounts?signin=${encodeURIComponent(id!)}`, action: "Sign in again" })
     else out.push({ ...alert, text: `${ending.accounts.length} Claude logins end soon`, to: "/accounts", action: "Open accounts" })
   }
@@ -222,22 +224,29 @@ export function Overview() {
             </div>
           </div>
 
-          {alerts.shown.map((a) => (
-            <div className="attn" key={a.key} role="alert">
-              <span className="msg">
-                <span className="dot dot-sig" />
+          {alerts.shown.map((a) => {
+            const said = (
+              <>
                 {a.text}
                 {a.detail ? (
                   <span className={a.mono ? "mu mono" : "mu"} translate={a.mono ? "no" : undefined}>
                     {a.detail}
                   </span>
                 ) : null}
-              </span>
-              <Link className={a.primary ? "btn btn-inv btn-sm" : "btn btn-sm"} to={a.to}>
-                {a.action}
-              </Link>
-            </div>
-          ))}
+              </>
+            )
+            return (
+              <div className="attn" key={a.key} role="alert">
+                <span className="msg">
+                  <span className={a.warn ? "dot" : "dot dot-sig"} />
+                  {a.warn ? <span className="msg-warn">{said}</span> : said}
+                </span>
+                <Link className={a.primary ? "btn btn-inv btn-sm" : "btn btn-sm"} to={a.to}>
+                  {a.action}
+                </Link>
+              </div>
+            )
+          })}
           {alerts.more > 0 || allAlerts ? (
             <p className="attn-more mu">
               <button ref={alertsToggle} type="button" className="btn btn-sm" aria-expanded={allAlerts} onClick={() => setAllAlerts((v) => !v)}>

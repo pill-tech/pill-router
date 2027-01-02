@@ -457,6 +457,17 @@ svg.ic.sm {
   gap: 10px;
   font-weight: 500;
 }
+/* The days stay on one line, and drop under the text when both don't fit. */
+.msg-warn {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.msg-warn > .mu {
+  white-space: nowrap;
+}
 .dot {
   width: 6px;
   height: 6px;
