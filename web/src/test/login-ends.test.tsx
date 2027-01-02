@@ -4,9 +4,10 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest"
 import { demoFetch } from "../api/demo"
 import type { Account, LoginEnds, LoginsEndingAttention, OverviewResponse } from "../api/types"
 import { AccountDrawer } from "../components/AccountDrawer"
+import { ActivityLog, eventTone } from "../components/ActivityLog"
 import { Shell } from "../components/Shell"
 import { daySpan, loginEndsSoon, loginEndsText } from "../lib/format"
-import { overviewAlerts } from "../views/Overview"
+import { Overview, overviewAlerts } from "../views/Overview"
 import { stubFetchWithDemo } from "./fetch-demo"
 
 const DAY = 86_400_000
@@ -113,6 +114,16 @@ describe("the overview alert", () => {
     expect(alertsOf(await overview(["cc-max-1", "cc-max-3"])).filter((a) => a.key !== "logins")).toEqual(without)
   })
 
+  test("it is a warning in ink, and every other alert keeps its Signal dot", async () => {
+    render(<Overview />)
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Show 3 more alerts" }))
+    const row = (await screen.findByText("3 Claude logins end soon")).closest(".attn")!
+    expect(row.querySelector(".dot")).not.toHaveClass("dot-sig")
+    const others = [...document.querySelectorAll(".attn")].filter((r) => r !== row)
+    expect(others).toHaveLength(5)
+    for (const r of others) expect(r.querySelector(".dot")).toHaveClass("dot-sig")
+  })
+
   test("the demo shows it, and the navigation badge counts only accounts that need something", async () => {
     const ov = await demoFetch<OverviewResponse>("GET", "/api/overview")
     const needing = ov.accounts.filter((a) => a.enabled && (a.needs_signin || a.validation_required || a.account_health?.state === "broken" || a.account_health?.state === "suspect"))
@@ -124,5 +135,19 @@ describe("the overview alert", () => {
     await userEvent.setup().click(await screen.findByRole("button", { name: "Show 3 more alerts" }))
     expect(await screen.findByText("3 Claude logins end soon")).toBeInTheDocument()
     expect((await screen.findAllByLabelText(`${needing.length} accounts need attention`)).length).toBeGreaterThan(0)
+  })
+})
+
+describe("the activity log", () => {
+  test("logins that end soon are a warning; a needed sign-in still takes Signal", async () => {
+    const alert = { kind: "signin_alert", severity: "warn" } as const
+    expect(eventTone({ ...alert, detail: { accounts: ["cc-max-1"], login_ends: ends(7, 10) } })).toBe("warn")
+    expect(eventTone(alert)).toBe("crit")
+    expect(eventTone({ ...alert, detail: null })).toBe("crit")
+    render(<ActivityLog now={Date.now()} limit={50} label="Recent activity" />)
+    const line = (await screen.findByText(/^3 Claude logins end /)).closest("li")!
+    expect(line).toHaveClass("ev-warn")
+    expect(line).not.toHaveTextContent("Needs attention")
+    expect(screen.getByText(/Claude Max #4 needs to be signed in again/).closest("li")).toHaveClass("ev-crit")
   })
 })
