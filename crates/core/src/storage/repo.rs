@@ -109,7 +109,7 @@ pub(super) fn parse_ts(s: &str) -> Option<DateTime<Utc>> {
 }
 
 /// Fixed-width UTC timestamp that sorts correctly as text.
-fn ts_sortable(t: DateTime<Utc>) -> String {
+pub(super) fn ts_sortable(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
 }
 

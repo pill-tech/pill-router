@@ -1754,14 +1754,14 @@ fn spawn_maintenance(
 fn warn_of_login_ends(db: &Database, config: &ConfigStore, pool: &ModelPoolRouter) {
     let needs_signin = |id: &str| pool.quotas().get(id).is_some_and(|q| q.needs_signin);
     let cfg = config.current();
-    let ids = cfg
+    let labels = cfg
         .accounts
         .iter()
         .filter(|a| a.enabled && a.provider == SubscriptionProvider::ClaudeCode)
         .filter(|a| !needs_signin(&a.id))
-        .map(|a| a.id.clone())
+        .map(|a| (a.id.clone(), a.label.clone()))
         .collect();
-    if let Err(e) = db.warn_of_login_ends(pool.now(), &ids) {
+    if let Err(e) = db.warn_of_login_ends(pool.now(), &labels) {
         tracing::warn!(error = %e, "could not warn of logins that end soon");
     }
 }
@@ -3362,7 +3362,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().display().to_string();
         let account = |id: &str, provider: &str, enabled: bool| {
-            format!("[[accounts]]\nid = \"{id}\"\nprovider = \"{provider}\"\nenabled = {enabled}\n")
+            format!(
+                "[[accounts]]\nid = \"{id}\"\nprovider = \"{provider}\"\nlabel = \"Claude {id}\"\nenabled = {enabled}\n"
+            )
         };
         let cfg = RouterConfig::parse(&format!(
             "[server]\ndata_dir = {data_dir:?}\n{}{}{}{}",
@@ -3411,6 +3413,9 @@ mod tests {
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         let detail = warnings[0].detail.as_ref().unwrap();
         assert_eq!(detail["accounts"], json!(["on"]));
+        assert_eq!(warnings[0].account_id.as_deref(), Some("on"));
+        let summary = &warnings[0].summary;
+        assert!(summary.starts_with("Claude on login ends "), "{summary}");
     }
 
     fn panic_fixture() -> (tempfile::TempDir, ConfigStore, Services) {

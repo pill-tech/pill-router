@@ -741,7 +741,8 @@ async fn a_refused_renewal_or_another_provider_leaves_the_login_end() {
     e.db.record_login(ID, end, Some(end)).unwrap();
     refresher(&e, &ep).fresh(ID).await.unwrap_err();
     assert_eq!(login(&e), [Some(end); 2]);
-    assert_eq!(e.db.login_ends(ID).unwrap(), None, "it needs a sign-in");
+    let ends = e.db.login_ends(ID, chrono::Utc::now()).unwrap();
+    assert_eq!(ends, None, "it needs a sign-in");
 
     let ep = Endpoint::start(Reply::Rotate).await;
     ep.answer();
@@ -807,6 +808,49 @@ async fn an_adopted_credential_reports_its_login_end() {
     }
 }
 
+/// A date that is always 30 days ahead says nothing. Two renewals minutes
+/// apart give nearly the same one, and finding the second in the harness's
+/// file hours later makes them no further apart.
+#[tokio::test]
+async fn a_file_read_late_reports_from_when_it_was_written() {
+    let now = chrono::Utc::now();
+    let rolling = |at| at + chrono::Duration::days(30);
+    // The router's renewal, and the harness's 5 minutes later, which the
+    // router finds after another 2 hours. Or the file's time is ahead.
+    let ours = now - chrono::Duration::minutes(125);
+    let theirs = now - chrono::Duration::minutes(120);
+    let ahead = now + chrono::Duration::minutes(60);
+    for written in [theirs, ahead] {
+        let ep = Endpoint::start(Reply::Unavailable).await;
+        let e = env_for(&ep, CLAUDE, 3600);
+        let (began, ends) = (now - chrono::Duration::days(15), rolling(now));
+        let ends = ends - chrono::Duration::days(15);
+        e.db.record_login(ID, began, Some(ends)).unwrap();
+        e.db.note_login_end(ID, rolling(ours), ours, ours).unwrap();
+
+        let rotated = credential("harness-at", "harness-rt", 7200);
+        let path = materialize_credential(CLAUDE, &e.home(CLAUDE, ID), &rotated).unwrap();
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let says = rolling(written).timestamp_millis();
+        v["claudeAiOauth"]["refreshTokenExpiresAt"] = json!(says);
+        std::fs::write(&path, v.to_string()).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(written.into()).unwrap();
+
+        refresher(&e, &ep).fresh(ID).await.unwrap();
+        assert_eq!(in_vault(&e, CLAUDE), pair("harness-at", "harness-rt"));
+        assert_eq!(login(&e), [Some(began), Some(ends)], "not confirmed");
+        let [said, since] = reported(&e).map(Option::unwrap);
+        if written == theirs {
+            assert_eq!((said, since), (rolling(ours), ours), "the first stands");
+        } else {
+            assert_eq!(said.timestamp(), rolling(written).timestamp());
+            let off = (since - now).num_seconds();
+            assert!((0..120).contains(&off), "never ahead: {off}");
+        }
+    }
+}
+
 /// With nothing in the vault, the harness's file is a sign-in done inside it.
 #[tokio::test]
 async fn a_credential_adopted_into_an_empty_vault_is_a_sign_in() {
@@ -836,7 +880,7 @@ async fn a_credential_adopted_into_an_empty_vault_is_a_sign_in() {
         assert_eq!(ends, None, "{written}: the file's date is only a report");
         let said = reported(&e)[0].unwrap();
         assert_eq!(said.timestamp(), day(27).timestamp(), "{written}");
-        let ends = e.db.login_ends(ID).unwrap().unwrap();
+        let ends = e.db.login_ends(ID, now).unwrap().unwrap();
         assert!(ends.estimated, "{written}");
     }
 }

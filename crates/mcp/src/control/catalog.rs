@@ -144,7 +144,7 @@ impl ControlPlane {
     /// When the logins end, by account id: read once for a request that shows
     /// many accounts.
     pub fn login_ends(&self) -> Result<LoginEndsById, ControlError> {
-        Ok(self.db.all_login_ends()?)
+        Ok(self.db.all_login_ends(self.clock.now())?)
     }
 
     pub(crate) fn account_view(&self, id: &str) -> Result<Value, ControlError> {
@@ -229,7 +229,7 @@ impl ControlPlane {
         } else if let Some(logins) = logins {
             logins.get(id).copied()
         } else {
-            self.db.login_ends(id)?
+            self.db.login_ends(id, now)?
         };
         Ok(json!({
             "id": acct.id,

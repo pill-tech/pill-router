@@ -568,8 +568,18 @@ pub fn summary_signed_in(label: &str) -> String {
     format!("{} is signed in and ready", trimmed(label))
 }
 
-/// The logins of `count` Claude Code accounts end soon.
+/// The login of a Claude Code account ends soon.
+pub fn summary_login_ends(label: &str, ends: &LoginEnds) -> String {
+    format!("{} login ends {}", trimmed(label), login_days(ends))
+}
+
+/// The logins of `count` Claude Code accounts, more than one, end soon.
 pub fn summary_logins_end(count: usize, ends: &LoginEnds) -> String {
+    format!("{count} Claude logins end {}", login_days(ends))
+}
+
+/// `9–12 Jan (estimated)`.
+fn login_days(ends: &LoginEnds) -> String {
     let (from, to) = (ends.earliest, ends.latest);
     let days = if from.date_naive() == to.date_naive() {
         to.format("%-d %b").to_string()
@@ -578,11 +588,8 @@ pub fn summary_logins_end(count: usize, ends: &LoginEnds) -> String {
     } else {
         format!("{} – {}", from.format("%-d %b"), to.format("%-d %b"))
     };
-    format!(
-        "{count} Claude login{} {days}{}",
-        if count == 1 { " ends" } else { "s end" },
-        if ends.estimated { " (estimated)" } else { "" }
-    )
+    let estimated = if ends.estimated { " (estimated)" } else { "" };
+    format!("{days}{estimated}")
 }
 
 /// An operator changed an account's routing priority.
@@ -644,7 +651,10 @@ mod tests {
                 latest: at(to),
                 estimated,
             };
-            summary_logins_end(count, &ends)
+            match count {
+                1 => summary_login_ends(" Claude Max #4 ", &ends),
+                _ => summary_logins_end(count, &ends),
+            }
         };
         for (got, want) in [
             (
@@ -652,8 +662,12 @@ mod tests {
                 "29 Claude logins end 9–14 Jan (estimated)",
             ),
             (
-                say(1, "2027-01-09", "2027-01-12", false),
-                "1 Claude login ends 9–12 Jan",
+                say(1, "2027-01-09", "2027-01-12", true),
+                "Claude Max #4 login ends 9–12 Jan (estimated)",
+            ),
+            (
+                say(1, "2027-01-30", "2027-02-02", false),
+                "Claude Max #4 login ends 30 Jan – 2 Feb",
             ),
             (
                 say(2, "2026-12-30", "2027-01-02", false),

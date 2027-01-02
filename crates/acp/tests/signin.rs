@@ -488,7 +488,7 @@ async fn a_claude_code_sign_in_stores_when_its_login_ends() {
     ] {
         e.db.set_account_meta(&id, META_WARNED, "2026-12-01T00:00:00Z")
             .unwrap();
-        e.db.note_login_end(&id, ends, last).unwrap();
+        e.db.note_login_end(&id, ends, last, last).unwrap();
         let s = m.start(provider, "new", Some(&id)).await.unwrap();
         let code = match bad {
             "" => "plain".to_string(),

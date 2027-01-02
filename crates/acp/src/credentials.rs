@@ -55,6 +55,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 use tokio::time::Instant;
 use tracing::Instrument;
 
@@ -212,18 +213,20 @@ pub(crate) fn record_login(
 }
 
 /// `cred`, just stored, came from a renewal, the router's or the harness's:
-/// take in what it reports about the end of the login. A failure is only
-/// logged, as in [`record_login`]. Call it inside [`credential_writes`].
+/// take in what it reported, `at`, about the end of the login. That is when it
+/// was renewed, not when the router found out. A failure is only logged, as in
+/// [`record_login`]. Call it inside [`credential_writes`].
 fn note_login_end(
     db: &Database,
     provider: SubscriptionProvider,
     account_id: &str,
     cred: &OAuthCredential,
+    at: DateTime<Utc>,
 ) {
     let (SubscriptionProvider::ClaudeCode, Some(ends)) = (provider, cred.login_ends_at) else {
         return;
     };
-    if let Err(e) = db.note_login_end(account_id, ends, Utc::now()) {
+    if let Err(e) = db.note_login_end(account_id, ends, at, Utc::now()) {
         tracing::warn!(account = account_id, error = %e, "could not store when the login ends");
     }
 }
@@ -246,6 +249,11 @@ pub(crate) fn write_home(
     let mtime: DateTime<Utc> = std::fs::metadata(&path)?.modified()?.into();
     db.set_account_meta(account_id, META_HOME_WRITTEN, &mtime.to_rfc3339())?;
     Ok(())
+}
+
+/// When a file with this `mtime` was written: never later than now.
+fn written_at(mtime: SystemTime) -> DateTime<Utc> {
+    DateTime::from(mtime).min(Utc::now())
 }
 
 fn same_tokens(a: &OAuthCredential, b: &OAuthCredential) -> bool {
@@ -323,9 +331,9 @@ pub(crate) fn reconcile_in_turn(
         (None, Some((h, mtime))) => {
             // Signed in from inside the harness: adopt it.
             store_vault_credential(db, vault, account_id, &h)?;
-            let at = DateTime::from(mtime).min(Utc::now());
+            let at = written_at(mtime);
             record_login(db, provider, account_id, at, None);
-            note_login_end(db, provider, account_id, &h);
+            note_login_end(db, provider, account_id, &h, at);
             Ok(Some(h))
         }
         (Some(v), None) => {
@@ -351,7 +359,7 @@ pub(crate) fn reconcile_in_turn(
                     "harness rotated its credential; synced it back into the vault"
                 );
                 store_vault_credential(db, vault, account_id, &merged)?;
-                note_login_end(db, provider, account_id, &merged);
+                note_login_end(db, provider, account_id, &merged, written_at(mtime));
                 Ok(Some(merged))
             } else {
                 write_home(db, provider, account_id, home, &v, oauth)?;
@@ -743,7 +751,7 @@ impl OAuthRefresher {
         };
         // Persist before anyone can use the rotated token.
         store_vault_credential(&self.db, &self.vault, account_id, &fresh)?;
-        note_login_end(&self.db, provider, account_id, &fresh);
+        note_login_end(&self.db, provider, account_id, &fresh, Utc::now());
         let home = account_home(&self.data_dir, provider, account_id);
         if home.exists() {
             let settings = self.settings.resolve(&self.config);

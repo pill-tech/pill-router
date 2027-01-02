@@ -48,8 +48,9 @@ const CONFIRMS_AFTER: Duration = Duration::hours(1);
 /// A confirmed end this much later than the known one is another login's.
 const ANOTHER_LOGIN: Duration = Duration::days(1);
 /// How far apart two notes of one moment may be: a sign-in and its line in the
-/// log, which follows the first probe, or the clocks of two processes.
-const SLACK: Duration = Duration::hours(1);
+/// log, which follows the first probe, or the clocks of two processes. What is
+/// noted further ahead of now is from a clock that was wrong.
+pub(crate) const SLACK: Duration = Duration::hours(1);
 
 /// `at`, unless a login cannot end then: in the past, or more than 366 days
 /// from `now`.
@@ -129,22 +130,22 @@ impl StoredLogin {
         unseen
     }
 
-    /// A renewal said, `now`, that the login ends at `ends`. That may be the
+    /// A renewal said, `at`, that the login ends at `ends`. That may be the
     /// real end or always the same time ahead, so it counts only when an
     /// earlier renewal said the same.
-    pub fn report(&mut self, ends: DateTime<Utc>, now: DateTime<Utc>) {
-        let same = |r: &ReportedEnd| (ends - r.ends).abs() <= SAME_END && r.since <= now;
+    pub fn report(&mut self, ends: DateTime<Utc>, at: DateTime<Utc>) {
+        let same = |r: &ReportedEnd| (ends - r.ends).abs() <= SAME_END && r.since <= at;
         let Some(first) = self.reported.filter(same) else {
-            self.reported = Some(ReportedEnd { ends, since: now });
+            self.reported = Some(ReportedEnd { ends, since: at });
             return;
         };
-        if now - first.since < CONFIRMS_AFTER {
+        if at - first.since < CONFIRMS_AFTER {
             return;
         }
         if ends - self.known_ends().latest > ANOTHER_LOGIN {
             // A sign-in was missed. It was not before this, and not ahead.
             let soonest = ends - Duration::days(ESTIMATE_DAYS.1);
-            self.signed_in_at = Some(soonest.min(now).max(self.began()));
+            self.signed_in_at = Some(soonest.min(at).max(self.began()));
             self.ends_at = Some(ends);
             self.warned_at = None;
         } else if self.ends_at.is_none_or(|known| ends < known) {
